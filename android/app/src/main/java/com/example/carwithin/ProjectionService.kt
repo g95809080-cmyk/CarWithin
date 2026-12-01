@@ -35,6 +35,16 @@ internal data class ProjectionState(
     val testPattern: Boolean = false,
     val fps: Int = 20,
     val model: InstrumentModel = InstrumentModel.NINEBOT_FIVE,
+    val scale: StreamProfile.Scale = StreamProfile.Scale.FIT,
+    val canvasPreset: CarLifeCanvasPreset = CarLifeCanvasPreset.ULTRAWIDE_1200,
+    val qrSsid: String = "",
+    val qrPassword: String = "",
+    val qrMac: String = "",
+    val qrModelId: String = "",
+    val qrPeerName: String = "",
+    val qrSn: String = "",
+    val qrChannel: String = "",
+    val qrLinkMode: EasyConnQrParser.LinkMode = EasyConnQrParser.LinkMode.WIFI_DIRECT,
     val logs: List<String> = emptyList(),
 )
 
@@ -51,6 +61,7 @@ class ProjectionService : Service() {
     private val preview = VideoPreview()
     private var previewSurface: Surface? = null
     private lateinit var p2p: P2pController
+    private lateinit var wifiAp: WifiApConnector
     private var route: P2pController.Route? = null
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
@@ -62,35 +73,73 @@ class ProjectionService : Service() {
         super.onCreate()
 
         val savedModel = InstrumentModel.entries.find { it.name == settings.getString("model", null) }
+        val savedScale = StreamProfile.Scale.values().find { it.name == settings.getString("scale", null) } ?: StreamProfile.Scale.FIT
+        val defaultCanvas = if (savedModel == InstrumentModel.DAYANG_VRX150) CarLifeCanvasPreset.COMPAT_800
+        else CarLifeCanvasPreset.ULTRAWIDE_1200
+        val savedCanvas = CarLifeCanvasPreset.entries.find { it.name == settings.getString("canvas_preset", null) } ?: defaultCanvas
+        val savedQrSsid = settings.getString("qr_ssid", "").orEmpty()
+        val savedQrPwd = settings.getString("qr_password", "").orEmpty()
+        val savedQrMac = settings.getString("qr_mac", "").orEmpty()
+        val savedQrModelId = settings.getString("qr_model_id", "").orEmpty()
+        val savedQrPeerName = settings.getString("qr_peer_name", "").orEmpty()
+        val savedQrSn = settings.getString("qr_sn", "").orEmpty()
+        val savedQrChannel = settings.getString("qr_channel", "").orEmpty()
+        val savedQrMode = EasyConnQrParser.LinkMode.values().find { it.name == settings.getString("qr_link_mode", null) }
+            ?: EasyConnQrParser.LinkMode.WIFI_DIRECT
+        preview.scaleMode = savedScale
         mutableState.update {
+            val activeModel = savedModel ?: it.model
+            val reqW = if (activeModel.isEasyConn) savedCanvas.width else activeModel.requestWidth
+            val reqH = if (activeModel.isEasyConn) savedCanvas.height else activeModel.requestHeight
             it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
-                model = savedModel ?: it.model)
+                model = activeModel,
+                scale = savedScale,
+                canvasPreset = savedCanvas,
+                qrSsid = savedQrSsid,
+                qrPassword = savedQrPwd,
+                qrMac = savedQrMac,
+                qrModelId = savedQrModelId,
+                qrPeerName = savedQrPeerName,
+                qrSn = savedQrSn,
+                qrChannel = savedQrChannel,
+                qrLinkMode = savedQrMode,
+                width = reqW,
+                height = reqH)
         }
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
             override fun peers(peers: List<WifiP2pDevice>) = mutableState.update { it.copy(peers = peers) }
-            override fun route(next: P2pController.Route?) {
-                if (next != route) stopOutput()
-                route = next
-                mutableState.update { it.copy(
-                    connected = next != null,
-                    connecting = false,
-                    connection = next?.let { "已连接 " + it.target().name() } ?: it.connection,
-                    output = if (next == null && autoOutput) "等待连接仪表" else it.output,
-                ) }
-                if (next != null) {
-                    val key = state.value.model.name
-                    settings.edit().putString("target_name_" + key, next.target().name())
-                        .putString("target_mac_" + key, next.target().mac()).apply()
-                    if (autoOutput) startOutput(false)
-                }
-            }
+            override fun route(next: P2pController.Route?) = onRouteChanged(next)
             override fun connectionStatus(message: String, connecting: Boolean) {
+                mutableState.update { it.copy(connection = message, connecting = connecting) }
+            }
+        })
+        wifiAp = WifiApConnector(this, object : WifiApConnector.Listener {
+            override fun log(message: String) = record(message)
+            override fun route(next: P2pController.Route?) = onRouteChanged(next)
+            override fun status(message: String, connecting: Boolean) {
                 mutableState.update { it.copy(connection = message, connecting = connecting) }
             }
         })
         val notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "投屏会话", NotificationManager.IMPORTANCE_LOW))
+    }
+
+    private fun onRouteChanged(next: P2pController.Route?) {
+        if (next != route) stopOutput()
+        route = next
+        mutableState.update { it.copy(
+            connected = next != null,
+            connecting = false,
+            connection = next?.let { "已连接 " + it.target().name() } ?: it.connection,
+            output = if (next == null && autoOutput) "等待连接仪表" else it.output,
+        ) }
+        if (next != null) {
+            val key = state.value.model.name
+            settings.edit().putString("target_name_" + key, next.target().name())
+                .putString("target_mac_" + key, next.target().mac()).apply()
+            if (autoOutput) startOutput(false)
+        }
     }
 
     override fun onBind(intent: Intent): IBinder = LocalBinder()
@@ -107,18 +156,157 @@ class ProjectionService : Service() {
 
     internal fun selectModel(model: InstrumentModel) {
         if (state.value.connecting || route != null) return
-        mutableState.update { it.copy(model = model) }
-        settings.edit().putString("model", model.name).apply()
+        val preset = if (model == InstrumentModel.DAYANG_VRX150) CarLifeCanvasPreset.COMPAT_800 else state.value.canvasPreset
+        val nextFps = if (model == InstrumentModel.DAYANG_VRX150) 25 else state.value.fps
+        val reqW = if (model.isEasyConn) preset.width else model.requestWidth
+        val reqH = if (model.isEasyConn) preset.height else model.requestHeight
+        mutableState.update { it.copy(model = model, width = reqW, height = reqH, fps = nextFps) }
+        settings.edit().putString("model", model.name).putString("canvas_preset", preset.name).putInt("fps", nextFps).apply()
+    }
+
+    internal fun selectScale(scale: StreamProfile.Scale) {
+        preview.scaleMode = scale
+        mutableState.update { it.copy(scale = scale) }
+        settings.edit().putString("scale", scale.name).apply()
+        record("画面填充模式已切换为：" + scaleTitle(scale))
+    }
+
+    internal fun selectCanvasPreset(preset: CarLifeCanvasPreset) {
+        if (source != null) return
+        val model = state.value.model
+        val reqW = if (model.isEasyConn) preset.width else model.requestWidth
+        val reqH = if (model.isEasyConn) preset.height else model.requestHeight
+        mutableState.update { it.copy(canvasPreset = preset, width = reqW, height = reqH) }
+        settings.edit().putString("canvas_preset", preset.name).apply()
     }
 
     internal fun connect(device: WifiP2pDevice) {
         if (!state.value.model.matches(device.deviceName)) return
+        wifiAp.disconnect()
         runCatching { Target(device.deviceName.orEmpty(), device.deviceAddress.orEmpty()) }
-            .onSuccess { p2p.connect(it, false) }
+            .onSuccess { p2p.connect(it, false, state.value.model.isEasyConn) }
             .onFailure { record("设备缺少完整名称或地址") }
     }
 
-    internal fun disconnect() = p2p.disconnect()
+    internal fun applyQrText(raw: String): Result<EasyConnQrParser.ParsedQr> = runCatching {
+        val parsed = EasyConnQrParser.parse(raw)
+        saveQrConfig(parsed)
+        val modeLabel = if (parsed.recommendedMode() == EasyConnQrParser.LinkMode.WIFI_DIRECT) "WLAN 直连" else "车机热点"
+        record(
+            "二维码解析成功：SSID=${parsed.ssid()}，P2P名=${parsed.peerName().ifEmpty { "-" }}，" +
+                "ModelID=${parsed.modelId().ifEmpty { "-" }}，Channel=${parsed.channel().ifEmpty { "-" }}，" +
+                "SN=${parsed.sn().ifEmpty { "-" }}，MAC=${parsed.mac().ifEmpty { "-" }}，推荐=${modeLabel}",
+        )
+        parsed
+    }
+
+    internal fun saveQrConfig(parsed: EasyConnQrParser.ParsedQr) {
+        val cleanSsid = parsed.ssid().trim()
+        val cleanPwd = parsed.password().trim()
+        val cleanMac = EasyConnQrParser.normalizeMac(parsed.mac())
+        val cleanModel = parsed.modelId().trim()
+        val cleanPeer = parsed.peerName().trim()
+        val cleanSn = parsed.sn().trim()
+        val cleanChannel = parsed.channel().trim()
+        mutableState.update {
+            it.copy(
+                qrSsid = cleanSsid,
+                qrPassword = cleanPwd,
+                qrMac = cleanMac,
+                qrModelId = cleanModel,
+                qrPeerName = cleanPeer,
+                qrSn = cleanSn,
+                qrChannel = cleanChannel,
+                qrLinkMode = parsed.recommendedMode(),
+            )
+        }
+        settings.edit()
+            .putString("qr_ssid", cleanSsid)
+            .putString("qr_password", cleanPwd)
+            .putString("qr_mac", cleanMac)
+            .putString("qr_model_id", cleanModel)
+            .putString("qr_peer_name", cleanPeer)
+            .putString("qr_sn", cleanSn)
+            .putString("qr_channel", cleanChannel)
+            .putString("qr_link_mode", parsed.recommendedMode().name)
+            .apply()
+    }
+
+    internal fun saveQrConfig(
+        ssid: String,
+        password: String,
+        mac: String,
+        modelId: String,
+        mode: EasyConnQrParser.LinkMode,
+    ) {
+        val cleanSsid = ssid.trim()
+        val cleanPwd = password.trim()
+        val cleanMac = EasyConnQrParser.normalizeMac(mac)
+        val cleanModel = modelId.trim()
+        val previous = state.value
+        val sameSsid = cleanSsid == previous.qrSsid
+        val cleanPeer = if (sameSsid) previous.qrPeerName.ifBlank { cleanSsid } else cleanSsid
+        val cleanSn = if (sameSsid) previous.qrSn else ""
+        val cleanChannel = if (sameSsid) previous.qrChannel else ""
+        mutableState.update {
+            it.copy(
+                qrSsid = cleanSsid,
+                qrPassword = cleanPwd,
+                qrMac = cleanMac,
+                qrModelId = cleanModel,
+                qrPeerName = cleanPeer,
+                qrSn = cleanSn,
+                qrChannel = cleanChannel,
+                qrLinkMode = mode,
+            )
+        }
+        settings.edit()
+            .putString("qr_ssid", cleanSsid)
+            .putString("qr_password", cleanPwd)
+            .putString("qr_mac", cleanMac)
+            .putString("qr_model_id", cleanModel)
+            .putString("qr_peer_name", cleanPeer)
+            .putString("qr_sn", cleanSn)
+            .putString("qr_channel", cleanChannel)
+            .putString("qr_link_mode", mode.name)
+            .apply()
+    }
+
+    internal fun connectSavedEasyConn() {
+        val current = state.value
+        val ssid = current.qrSsid.trim()
+        if (ssid.isEmpty()) {
+            record("请先扫描仪表二维码或填写 Wi-Fi 名称")
+            mutableState.update { it.copy(connection = "请先扫码或输入 Wi-Fi 名称") }
+            return
+        }
+        if (current.qrLinkMode == EasyConnQrParser.LinkMode.WIFI_AP) {
+            p2p.disconnect()
+            wifiAp.connect(ssid, current.qrPassword, current.qrMac)
+        } else {
+            wifiAp.disconnect()
+            val mac = current.qrMac.ifBlank { "02:00:00:00:00:00" }
+            val peerName = current.qrPeerName.ifBlank { ssid }
+            runCatching { Target(peerName, mac) }
+                .onSuccess { p2p.connect(it, false, true) }
+                .onFailure { record("二维码中的名称或 MAC 格式无效：" + it.message) }
+        }
+    }
+
+    internal fun adoptActiveP2p() {
+        wifiAp.disconnect()
+        p2p.adoptActiveGroup(state.value.qrPeerName.ifBlank { state.value.qrSsid }.ifBlank { "EasyConn" })
+    }
+
+    internal fun adoptCurrentWifi() {
+        p2p.disconnect()
+        wifiAp.adoptCurrentWifi(state.value.qrSsid, state.value.qrMac)
+    }
+
+    internal fun disconnect() {
+        p2p.disconnect()
+        wifiAp.disconnect()
+    }
 
     internal fun selectFps(fps: Int) {
         if (source != null || output != null || fps !in listOf(20, 25, 30)) return
@@ -130,23 +318,26 @@ class ProjectionService : Service() {
         if (source != null) return
         if (state.value.testPattern) stopOutput()
         keepRunning()
-        val session = CarLifeSession(state.value.fps)
+        val current = state.value
+        val reqW = if (current.model.isEasyConn) current.canvasPreset.width else current.model.requestWidth
+        val reqH = if (current.model.isEasyConn) current.canvasPreset.height else current.model.requestHeight
+        val session = CarLifeSession(reqW, reqH, current.fps)
         source = session
         autoOutput = withInstrument
         session.attach(previewSurface)
-        mutableState.update { it.copy(carLifeRunning = true, source = "等待 Car+ 的本机 CarLife 连接") }
-        receiver.execute { session.link.connect(45_000) }
+        mutableState.update { it.copy(carLifeRunning = true, source = "等待小米 CarWith / Car+ 的本机 CarLife 连接") }
+        receiver.execute { session.link.connect(60_000) }
         if (autoOutput) prepareInstrument(canReconnect)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
                 receiver.execute { session.link.requestKeyframe() }
             }
-        }, 50_000)
+        }, 65_000)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
-                finishSource(session, "等待 CarLife 首帧超时，请检查 Car+ 版本和车联界面")
+                finishSource(session, "等待 CarLife 首帧超时，请检查小米 CarWith 无线 CarLife 是否已点开始连接")
             }
-        }, 75_000)
+        }, 90_000)
     }
 
     private fun prepareInstrument(canReconnect: Boolean) {
@@ -154,7 +345,26 @@ class ProjectionService : Service() {
             startOutput(false)
             return
         }
-        val model = state.value.model
+        val current = state.value
+        val model = current.model
+        if (model.isEasyConn && current.qrSsid.isNotBlank()) {
+            if (current.qrLinkMode == EasyConnQrParser.LinkMode.WIFI_AP) {
+                mutableState.update { it.copy(output = "正在连接已扫码的车机热点 " + current.qrSsid) }
+                record("CarLife 自动输出 · 连接已扫码车机热点 " + current.qrSsid)
+                if (!current.connecting) wifiAp.connect(current.qrSsid, current.qrPassword, current.qrMac)
+                return
+            } else if (canReconnect) {
+                val mac = current.qrMac.ifBlank { "02:00:00:00:00:00" }
+                val peerName = current.qrPeerName.ifBlank { current.qrSsid }
+                val target = runCatching { Target(peerName, mac) }.getOrNull()
+                if (target != null && !current.connecting) {
+                    mutableState.update { it.copy(output = "正在重连已扫码的仪表 " + peerName) }
+                    record("CarLife 自动输出 · 重连已扫码仪表 " + peerName)
+                    p2p.connect(target, true, true)
+                    return
+                }
+            }
+        }
         val key = model.name
         val name = settings.getString("target_name_" + key, null)
         val mac = settings.getString("target_mac_" + key, null)
@@ -169,7 +379,7 @@ class ProjectionService : Service() {
         }
         mutableState.update { it.copy(output = message) }
         record("CarLife 自动输出 · " + message)
-        if (target != null && canReconnect && !state.value.connecting) p2p.connect(target, true)
+        if (target != null && canReconnect && !state.value.connecting) p2p.connect(target, true, model.isEasyConn)
     }
 
     internal fun stopCarLife() {
@@ -272,7 +482,7 @@ class ProjectionService : Service() {
     internal fun record(message: String) {
         if (message.isBlank()) return
         android.util.Log.i("CarWithin", message)
-        mutableState.update { it.copy(logs = (listOf(message) + it.logs).take(30)) }
+        mutableState.update { it.copy(logs = (listOf(message) + it.logs).take(150)) }
     }
 
     private fun keepRunning() {
@@ -307,15 +517,17 @@ class ProjectionService : Service() {
         source = null
         session?.close()
         p2p.close()
+        wifiAp.close()
         receiver.shutdownNow()
         sender.shutdown()
         main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
-    private inner class CarLifeSession(fps: Int) : CarLifeLink.Callback, H264Decoder.Listener {
-        val link = CarLifeLink(this, InstrumentOutput.WIDTH, InstrumentOutput.HEIGHT, fps)
+    private inner class CarLifeSession(reqW: Int, reqH: Int, fps: Int) : CarLifeLink.Callback, H264Decoder.Listener {
+        val link = CarLifeLink(this, reqW, reqH, fps)
         private val surfaceDecoder = SurfaceAvcDecoder(main)
+        private val audioPlayer = CarLifeAudioPlayer(this@ProjectionService) { record(it) }
         private var instrumentDecoder: H264Decoder? = null
         private var instrumentWaitingForKey = false
         private var sps: ByteArray? = null
@@ -324,8 +536,8 @@ class ProjectionService : Service() {
         private var lastReceived = 0L
         private var lastRendered = 0L
         private var lastRequested = 0L
-        private var width = InstrumentOutput.WIDTH
-        private var height = InstrumentOutput.HEIGHT
+        private var width = reqW
+        private var height = reqH
         private var lastPts = 0L
         private var lastReport = 0L
         private var closed = false
@@ -372,6 +584,19 @@ class ProjectionService : Service() {
         }
 
         override fun onClosed(reason: String) = dispatch { finishSource(this, reason) }
+
+        override fun onAudioInit(tts: Boolean, sampleRate: Int, channelConfig: Int, sampleFormat: Int) {
+            if (!closed) audioPlayer.init(tts, sampleRate, channelConfig, sampleFormat)
+        }
+
+        override fun onAudioData(tts: Boolean, pcm: ByteArray) {
+            if (!closed) audioPlayer.write(tts, pcm)
+        }
+
+        override fun onAudioControl(tts: Boolean, messageId: Int) {
+            if (!closed) audioPlayer.control(tts, messageId)
+        }
+
         override fun onDecoderReady(width: Int, height: Int) = Unit
         override fun onDecoderError(message: String) = dispatch {
             stopOutput("仪表转码失败 · " + message)
@@ -449,6 +674,7 @@ class ProjectionService : Service() {
         fun close() {
             closed = true
             link.stop()
+            audioPlayer.release()
             surfaceDecoder.closeCodec()
             instrumentDecoder?.release()
             instrumentDecoder = null
@@ -459,5 +685,11 @@ class ProjectionService : Service() {
     companion object {
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
+
+        internal fun scaleTitle(scale: StreamProfile.Scale) = when (scale) {
+            StreamProfile.Scale.STRETCH -> "拉伸铺满（无黑边）"
+            StreamProfile.Scale.CROP -> "裁切铺满（不变形）"
+            StreamProfile.Scale.FIT -> "完整显示（留黑边）"
+        }
     }
 }

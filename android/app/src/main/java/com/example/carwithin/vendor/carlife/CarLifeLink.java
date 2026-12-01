@@ -106,6 +106,15 @@ public final class CarLifeLink {
 
     // 数据面
     static final int MSG_VIDEO_FRAME = 131073;         // 0x20001
+    public static final int MSG_MEDIA_INIT = 196609;        // 0x30001
+    public static final int MSG_MEDIA_STOP = 196610;        // 0x30002
+    public static final int MSG_MEDIA_PAUSE = 196611;       // 0x30003
+    public static final int MSG_MEDIA_RESUME_PLAY = 196612; // 0x30004
+    public static final int MSG_MEDIA_SEEK_TO = 196613;     // 0x30005
+    public static final int MSG_MEDIA_DATA = 196614;        // 0x30006
+    public static final int MSG_TTS_INIT = 262145;          // 0x40001
+    public static final int MSG_TTS_STOP = 262146;          // 0x40002
+    public static final int MSG_TTS_DATA = 262147;          // 0x40003
     static final int MSG_TOUCH_DOWN = 425986;
     static final int MSG_TOUCH_UP = 425987;
     static final int MSG_TOUCH_MOVE = 425988;
@@ -121,6 +130,15 @@ public final class CarLifeLink {
 
         /** 一帧 H.264（Annex-B，已解密）。 */
         void onVideoFrame(byte[] data, long timestampSec);
+
+        /** 媒体/TTS 音频初始化参数（采样率、声道、位深）。 */
+        default void onAudioInit(boolean tts, int sampleRate, int channelConfig, int sampleFormat) {}
+
+        /** 媒体/TTS 音频 PCM 数据（已解密）。 */
+        default void onAudioData(boolean tts, byte[] pcm) {}
+
+        /** 媒体/TTS 控制消息（STOP/PAUSE/RESUME 等）。 */
+        default void onAudioControl(boolean tts, int messageId) {}
 
         /** 会话结束（正常停止或出错）。 */
         void onClosed(String reason);
@@ -168,6 +186,9 @@ public final class CarLifeLink {
     private int cmdLogCount;
     private final AtomicLong videoBytes = new AtomicLong();
     private final AtomicLong videoFrames = new AtomicLong();
+    private final AtomicLong mediaFrames = new AtomicLong();
+    private final AtomicLong ttsFrames = new AtomicLong();
+    private int unknownAudioLogCount;
 
     public CarLifeLink(Callback callback, int width, int height, int fps) {
         this.callback = callback;
@@ -412,13 +433,63 @@ public final class CarLifeLink {
                 break;
             }
             case MEDIA:
-            case TTS:
+            case TTS: {
+                onAudio(f.channel == Channel.TTS, f.messageId, f.body);
+                break;
+            }
             case VR:
             case DATA:
-                // 本应用不转发音频，只做统计与丢弃
+                // VR 录音与扩展数据暂不处理
                 break;
             default:
                 break;
+        }
+    }
+
+    private void onAudio(boolean tts, int id, byte[] rawBody) {
+        String tag = tts ? "TTS" : "MEDIA";
+        byte[] body = rawBody;
+        if (encryptionOn && body.length > 0) {
+            body = tryDecrypt(body, tag + " 0x" + Integer.toHexString(id));
+        }
+        if ((!tts && id == MSG_MEDIA_INIT) || (tts && id == MSG_TTS_INIT)) {
+            int sampleRate = Proto.Reader.intField(body, 1, tts ? 16000 : 48000);
+            int channels = Proto.Reader.intField(body, 2, tts ? 1 : 2);
+            int format = Proto.Reader.intField(body, 3, 16);
+            d(tag + " 音频初始化 sr=" + sampleRate + " ch=" + channels
+                    + " fmt=" + format + " 长度=" + body.length);
+            callback.onAudioInit(tts, sampleRate, channels, format);
+            return;
+        }
+        if ((!tts && id == MSG_MEDIA_DATA) || (tts && id == MSG_TTS_DATA)) {
+            if (body.length == 0) {
+                return;
+            }
+            long count = (tts ? ttsFrames : mediaFrames).incrementAndGet();
+            if (count <= 3) {
+                String message = tag + " 音频帧 #" + count + " 字节=" + body.length
+                        + " 加密=" + encryptionOn;
+                d(message);
+                android.util.Log.i("CarLifeAudio", message);
+            }
+            callback.onAudioData(tts, body);
+            return;
+        }
+        if (id == MSG_MEDIA_STOP || id == MSG_MEDIA_PAUSE || id == MSG_MEDIA_RESUME_PLAY
+                || id == MSG_MEDIA_SEEK_TO || id == MSG_TTS_STOP) {
+            String message = tag + " 音频控制 0x" + Integer.toHexString(id)
+                    + " 长度=" + body.length;
+            d(message);
+            android.util.Log.i("CarLifeAudio", message);
+            callback.onAudioControl(tts, id);
+            return;
+        }
+        if (unknownAudioLogCount < 5) {
+            unknownAudioLogCount++;
+            String message = tag + " 未识别消息 0x" + Integer.toHexString(id)
+                    + " 长度=" + body.length;
+            d(message);
+            android.util.Log.i("CarLifeAudio", message);
         }
     }
 

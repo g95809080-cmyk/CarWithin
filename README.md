@@ -2,6 +2,10 @@
 
 [English](README.en.md) · **简体中文**
 
+> **野性生长实验室 Android 适配分支**
+>
+> 本仓库由微信公众号「野性生长实验室」维护，Android APK 与更新以本仓库 [GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 为准。iOS 主体仍来自上游 [xmz28/CarWithin](https://github.com/xmz28/CarWithin)，本 fork 不发布 iOS IPA。
+
 [![Platform: iOS 16.0+](https://img.shields.io/badge/iOS-16.0%2B-blue)](#下载与安装) [![Status: released](https://img.shields.io/badge/status-released-brightgreen)](#快速开始) [![Release](https://img.shields.io/github/v/release/xmz28/CarWithin?label=release)](https://github.com/xmz28/CarWithin/releases/latest)
 
 CarWithin 在同一台 iPhone 上启动、显示和触控本机 CarPlay。你可以直接在 iPhone 上用导航、音乐等 CarPlay 应用，也可以把画面送到同一局域网的车机浏览器、平板、电脑或另一台手机。浏览器接收支持触控回传。
@@ -12,13 +16,13 @@ CarWithin 在同一台 iPhone 上启动、显示和触控本机 CarPlay。你可
 
 ### iPhone / iPad
 
-- [从 GitHub Releases 下载](https://github.com/xmz28/CarWithin/releases/latest)。当前版本为 **1.0.7（构建 19）**。
+- [从上游 GitHub Releases 下载](https://github.com/xmz28/CarWithin/releases/latest)。当前版本为 **1.0.7（构建 19）**。
 - 下载 `CarWithin-1.0.7-unsigned.ipa`，用支持 IPA 的侧载工具按自己的签名方式签名并安装。按设备提示完成开发者信任或开启开发者模式。
 - 最低安装目标为 iOS/iPadOS 16.0，arm64；iOS 15 不支持安装。安装目标降低不等于所有旧系统均已实测，iOS 16.x 的本机 CarPlay、声音和后台行为仍需对应设备验证。实际可用性取决于设备、系统版本和签名方式。CarWithin 使用 iOS 私有接口，系统升级后可能需要重新验证。
 
 ### Android
 
-[下载 Android 1.0.0 APK](https://github.com/xmz28/CarWithin/releases/tag/android-v1.0.0) · [安装与仪表兼容说明](android/README.md)
+[下载 Android APK](https://github.com/g95809080-cmyk/CarWithin/releases) · [安装与仪表兼容说明](android/README.md) · [问题反馈](https://github.com/g95809080-cmyk/CarWithin/issues)
 
 安卓版通过手机的 CarLife 车联组件投屏，支持范围见安卓说明。首发版已在 OPPO Car+ 和九号 KZ110 五寸仪表上验证。
 
@@ -172,7 +176,7 @@ iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开�
 
 ## 反馈、赞赏与贡献者
 
-「设置 → 反馈与建议」打开[问卷星反馈问卷](https://v.wjx.cn/vm/e5IX6eZ.aspx)。诊断日志可从「诊断与实验 → 日志 → 复制日志」取得；提交前自行检查和遮挡无关个人信息。
+Android 问题请前往本仓库 [GitHub Issues](https://github.com/g95809080-cmyk/CarWithin/issues) 提交。诊断日志可从「设置 → 诊断与实验 → 复制全部连接日志」取得；提交前自行检查和遮挡无关个人信息。
 
 「关于 → 赞赏与支持」可查看赞赏和开发测试贡献名单，「请我喝杯咖啡」提供支付宝、微信入口。赞赏完全自愿，不影响使用、更新或适配安排。
 
@@ -193,7 +197,7 @@ iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开�
 - **网页打不开。** 确认 CarPlay 已启动、局域网接收页已打开、两台设备能互访，并用 App 显示的 HTTP 地址先试。能开 HTTP、HTTPS 提示证书问题时，按上面的步骤在接收设备上配置证书。
 - **连接成功但不出画面。** 试用 H.264、较低的分辨率或帧率，也可换浏览器。Redmi K30 5G 的 X 浏览器已实测能播放 HTTP 和 HTTPS。同机的 Chrome 109 曾遇到 H.265 解码失败。若切换网页后出现硬解码器资源不足，重启浏览器再试。
 - **网页有画面但没声音。** 检查是否已选「随画面传输（Wi-Fi）」并重新启动 CarPlay。若网页显示「开启声音」，点一下，再检查接收设备的音量。
-- **如何查版本或反馈问题。** 在「设置 → 关于」查看版本、检查更新或查看发布记录。反馈问题时请附 iPhone 和接收设备型号、系统、浏览器版本、HTTP/HTTPS、编码和分辨率，以及「设置 → 诊断与实验 → 日志」中相关片段。 [提交问题](https://github.com/xmz28/CarWithin/issues)
+- **如何查版本或反馈问题。** 在「设置 → 关于」查看版本、检查更新或查看发布记录。反馈问题时请附手机和接收设备型号、系统、浏览器版本、HTTP/HTTPS、编码和分辨率，以及「设置 → 诊断与实验 → 日志」中相关片段。 [提交问题](https://github.com/g95809080-cmyk/CarWithin/issues)
 
 ## 工作原理与许可
 
@@ -204,17 +208,25 @@ CarWithin 基于 tds-car-kit，完整组合程序按 AGPL-3.0-only 分发。原�
 
 ## 作者与支持
 
-### ☕ 请我喝杯咖啡
+### 关注野性生长实验室
 
-CarWithin 最初是我出于兴趣做的小工具。感谢大家分享自己的使用体验，帮我发现了不少设备兼容和投屏问题。如果它对你有帮助，欢迎请我喝杯咖啡，支持后续的开发、测试和维护。
+- 微信公众号：**野性生长实验室**
+- 小红书：**952762990** · [打开小红书主页](http://xhslink.com/m/5LCFi3p9du6)
+
+| 小红书二维码 |
+| :---: |
+| <img src="docs/support/xiaohongshu.png" alt="小红书二维码" width="156"> |
+| [查看小红书二维码大图](docs/support/xiaohongshu.png) |
+
+### ☕ 赞赏支持
+
+CarWithin 的 Android 适配由野性生长实验室维护，iOS 上游项目由 [xmz28](https://github.com/xmz28) 维护。如果这个分支对你有帮助，欢迎支持后续的开发、测试和维护。
 
 | 支付宝收款码 | 微信赞赏码 |
 | :---: | :---: |
 | <img src="docs/support/alipay.png" alt="支付宝收款码" width="156"> | <img src="docs/support/wechat.png" alt="微信赞赏码" width="156"> |
-| [打开支付宝链接](https://qr.alipay.com/fkx16608y1puemmltuocze0) | [查看微信赞赏码大图](docs/support/wechat.png) |
+| [打开支付宝链接](https://qr.alipay.com/2m616530twvmfgpjdqdvr3b) | [查看微信赞赏码大图](docs/support/wechat.png) |
 
 赞赏完全自愿，下载、使用和更新照常。点个 Star、分享项目或反馈问题，也都是支持。
 
-[关注作者（抖音）](https://v.douyin.com/x64M2NbYj0A/)
-
-Copyright © 2026 xmz28
+Copyright © 2026 野性生长实验室

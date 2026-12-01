@@ -4,9 +4,11 @@
 
 CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手机预览、触控回传和 Wi-Fi Direct 仪表投屏。
 
+本仓库是野性生长实验室维护的 Android 适配分支，Android APK 与更新以[本仓库 Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 为准。
+
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/xmz28/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
+从 [本仓库 GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
 ## 开始使用
 
@@ -26,6 +28,10 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 | 九号 7 寸、九号 4.3 寸 | 实验模式，待对应仪表验证 |
 | 台铃 4.3 寸、极核 6.2 寸 | 已接入协议预设，待 CarWithin 真机验证 |
 
+## 问题反馈
+
+遇到 Android 安装、连接或投屏问题时，请附手机型号、系统版本、仪表型号和相关诊断日志，提交到[本仓库 Issues](https://github.com/g95809080-cmyk/CarWithin/issues)。
+
 ## 从源码构建
 
 用 Android Studio 打开本目录。需要 JDK 21 和 Android SDK 37。首次构建由 Gradle Wrapper 下载对应版本和依赖。
@@ -36,6 +42,6 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 Linux 或 macOS 使用 ./gradlew，参数相同。Debug APK 位于 app/build/outputs/apk/debug/。正式发行包使用发布者自己的发行签名；应用版本和构建号定义在 app/build.gradle.kts。
 
-Android 的「关于 → 检查更新」从仓库 Latest 读取 update.json。独立发布且不标记 Latest 的 Android 包请从 Releases 手动下载。
+Android 的「关于 → 检查更新」从[本仓库 Latest Release](https://github.com/g95809080-cmyk/CarWithin/releases/latest) 读取 update.json。独立发布且不标记 Latest 的 Android 包请从 [Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 手动下载。
 
 代码按仓库的 [AGPL-3.0](../LICENSE) 发布。复用模块和第三方文本见 [Android 第三方声明](THIRD_PARTY_NOTICES.md)。

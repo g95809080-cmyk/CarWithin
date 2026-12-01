@@ -2,6 +2,8 @@ package com.example.carwithin
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -71,6 +73,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -84,9 +87,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -111,9 +118,77 @@ class MainActivity : ComponentActivity() {
             projection = null
         }
     }
+    private var pendingEasyConnAfterPerm = false
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (hasWifiPermission()) projection?.scan()
-        else projection?.record("请授予附近 Wi-Fi 设备或精确位置权限，然后重新扫描")
+        if (hasWifiPermission()) {
+            if (pendingEasyConnAfterPerm) {
+                pendingEasyConnAfterPerm = false
+                projection?.connectSavedEasyConn()
+            } else {
+                projection?.scan()
+            }
+        } else {
+            pendingEasyConnAfterPerm = false
+            projection?.record("请授予附近 Wi-Fi 设备或精确位置权限，然后重新连接")
+        }
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startQrScanner()
+        else android.widget.Toast.makeText(this, "请授予相机权限以扫描仪表二维码", android.widget.Toast.LENGTH_SHORT).show()
+    }
+    private val qrScanner = registerForActivityResult(ScanContract()) { result ->
+        val text = result.contents ?: return@registerForActivityResult
+        handleQrText(text, autoConnect = true)
+    }
+
+    private fun launchQrScan() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startQrScanner()
+        } else {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun startQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("请对准摩托车仪表上的亿连投屏二维码")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+        }
+        qrScanner.launch(options)
+    }
+
+    private fun handleQrText(raw: String, autoConnect: Boolean) {
+        val svc = projection ?: return
+        svc.applyQrText(raw)
+            .onSuccess { parsed ->
+                val modeTip = if (parsed.recommendedMode() == EasyConnQrParser.LinkMode.WIFI_DIRECT) "WLAN 直连" else "车机热点"
+                android.widget.Toast.makeText(
+                    this,
+                    "已填入 ${parsed.ssid()}（$modeTip）",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                if (autoConnect) {
+                    connectEasyConnWithPermission(svc, parsed.recommendedMode())
+                }
+            }
+            .onFailure {
+                android.widget.Toast.makeText(this, "解析失败：${it.message}", android.widget.Toast.LENGTH_LONG).show()
+                svc.record("二维码解析失败：${it.message}")
+            }
+    }
+
+    private fun connectEasyConnWithPermission(svc: ProjectionService, mode: EasyConnQrParser.LinkMode) {
+        if (mode == EasyConnQrParser.LinkMode.WIFI_AP || hasWifiPermission()) {
+            svc.connectSavedEasyConn()
+        } else {
+            pendingEasyConnAfterPerm = true
+            permissions.launch(
+                if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+                else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,7 +208,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
-    private enum class Page { HOME, SETTINGS, OUTPUT, ABOUT, HISTORY, DIAGNOSTICS, FULLSCREEN }
+    private enum class Page { HOME, SETTINGS, OUTPUT, ABOUT, HISTORY, DIAGNOSTICS, SUPPORT, FULLSCREEN }
 
     @Composable
     private fun Interface() {
@@ -147,7 +222,7 @@ class MainActivity : ComponentActivity() {
             Page.HOME -> 0
             Page.OUTPUT -> if (outputParent == Page.SETTINGS) 2 else 1
             Page.SETTINGS, Page.FULLSCREEN -> 1
-            Page.ABOUT, Page.DIAGNOSTICS -> 2
+            Page.ABOUT, Page.DIAGNOSTICS, Page.SUPPORT -> 2
             Page.HISTORY -> 3
         }
         var automatic by remember {
@@ -155,6 +230,7 @@ class MainActivity : ComponentActivity() {
         }
         var checking by remember { mutableStateOf(false) }
         var result by remember { mutableStateOf<UpdateResult?>(null) }
+        var supportQr by remember { mutableStateOf<SupportQr?>(null) }
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
@@ -197,7 +273,7 @@ class MainActivity : ComponentActivity() {
         }
         fun back() {
             page = when (page) {
-                Page.ABOUT, Page.DIAGNOSTICS -> Page.SETTINGS
+                Page.ABOUT, Page.DIAGNOSTICS, Page.SUPPORT -> Page.SETTINGS
                 Page.HISTORY -> Page.ABOUT
                 Page.OUTPUT -> outputParent
                 else -> Page.HOME
@@ -228,6 +304,7 @@ class MainActivity : ComponentActivity() {
                             Page.ABOUT -> "关于"
                             Page.HISTORY -> "版本记录"
                             Page.DIAGNOSTICS -> "诊断与实验"
+                            Page.SUPPORT -> "关注与支持"
                             Page.FULLSCREEN -> "CarLife"
                         }
                         Text(
@@ -278,6 +355,36 @@ class MainActivity : ComponentActivity() {
                                 Group("连接与画面") {
                                     Setting(Icons.Outlined.Share, Blue, "当前输出", state.model.title) { showOutput(Page.SETTINGS) }
                                     Rule()
+                                    var showScale by remember { mutableStateOf(false) }
+                                    Box {
+                                        Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo, "画面填充模式",
+                                            ProjectionService.scaleTitle(state.scale)) { showScale = true }
+                                        DropdownMenu(showScale, { showScale = false }) {
+                                            StreamProfile.Scale.values().forEach { mode ->
+                                                DropdownMenuItem(text = { Text(ProjectionService.scaleTitle(mode)) }, onClick = {
+                                                    service?.selectScale(mode)
+                                                    showScale = false
+                                                })
+                                            }
+                                        }
+                                    }
+                                    if (state.model.isEasyConn) {
+                                        Rule()
+                                        var showCanvas by remember { mutableStateOf(false) }
+                                        Box {
+                                            Setting(Icons.Outlined.Settings, Blue, "CarLife 画布尺寸", state.canvasPreset.title,
+                                                enabled = !state.carLifeRunning) { showCanvas = true }
+                                            DropdownMenu(showCanvas, { showCanvas = false }) {
+                                                CarLifeCanvasPreset.entries.forEach { preset ->
+                                                    DropdownMenuItem(text = { Text(preset.title) }, onClick = {
+                                                        service?.selectCanvasPreset(preset)
+                                                        showCanvas = false
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rule()
                                     var expanded by remember { mutableStateOf(false) }
                                     Box {
                                         Setting(ImageVector.vectorResource(R.drawable.ic_frame_speed), Indigo, "画面帧率", "${state.fps} FPS",
@@ -291,7 +398,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
-                                    Text("用于本机 CarLife 与九号 5 寸。其他仪表使用各自的投屏预设。",
+                                    Text("画面填充模式可在投屏过程中实时切换；CarLife 画布尺寸在重新启动 CarLife 后生效。",
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -306,11 +413,7 @@ class MainActivity : ComponentActivity() {
                                     })
                                 }
                                 Group("支持") {
-                                    Setting(Icons.Outlined.FavoriteBorder, Red, "关注作者", "抖音", external = true) { open("https://v.douyin.com/x64M2NbYj0A/") }
-                                    Rule()
-                                    Setting(ImageVector.vectorResource(R.drawable.ic_support_coffee), Orange, "请我喝杯咖啡", "支付宝", external = true) {
-                                        open("https://qr.alipay.com/fkx16608y1puemmltuocze0")
-                                    }
+                                    Setting(Icons.Outlined.FavoriteBorder, Red, "关注与支持", "野性生长实验室") { page = Page.SUPPORT }
                                     Rule()
                                     Setting(Icons.Outlined.Build, Indigo, "诊断与实验") { page = Page.DIAGNOSTICS }
                                     Rule()
@@ -329,7 +432,7 @@ class MainActivity : ComponentActivity() {
                                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 Text("CarWithin", style = MaterialTheme.typography.titleLarge,
                                                     fontWeight = FontWeight.Bold)
-                                                Text("Android ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）",
+                                                Text("Android ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）· VRX150 适配",
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     style = MaterialTheme.typography.bodyMedium)
                                             }
@@ -355,16 +458,65 @@ class MainActivity : ComponentActivity() {
                                     Rule()
                                     Setting(Icons.Outlined.DateRange, Indigo, "版本记录") { page = Page.HISTORY }
                                 }
-                                Text("Copyright © 2026 xmz28", Modifier.padding(horizontal = 8.dp),
+                                Text("Copyright © 2026 野性生长实验室", Modifier.padding(horizontal = 8.dp),
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Page.HISTORY -> History { release ->
                                 result = UpdateResult(release.name, release.notes.ifBlank { release.tag }, url = release.url)
                             }
+                            Page.SUPPORT -> {
+                                Group("关注") {
+                                    Setting(Icons.Outlined.Info, Blue, "微信公众号", "野性生长实验室") {
+                                        copyText("野性生长实验室", "公众号名称")
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.FavoriteBorder, Red, "小红书", "952762990", external = true) {
+                                        open("http://xhslink.com/m/5LCFi3p9du6")
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.Search, Indigo, "小红书二维码", "点击查看") {
+                                        supportQr = SupportQr(
+                                            "小红书二维码",
+                                            R.drawable.support_xiaohongshu,
+                                            "使用小红书扫一扫关注 952762990。",
+                                            "http://xhslink.com/m/5LCFi3p9du6",
+                                        )
+                                    }
+                                }
+                                Group("赞赏") {
+                                    Setting(ImageVector.vectorResource(R.drawable.ic_support_coffee), Orange, "微信赞赏码", "点击查看") {
+                                        supportQr = SupportQr(
+                                            "微信赞赏码",
+                                            R.drawable.support_wechat,
+                                            "使用微信扫一扫。赞赏完全自愿，不影响使用与更新。",
+                                            null,
+                                        )
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.Share, Blue, "支付宝收款码", "点击查看") {
+                                        supportQr = SupportQr(
+                                            "支付宝收款码",
+                                            R.drawable.support_alipay,
+                                            "使用支付宝扫一扫，或点下方按钮打开收款页。赞赏完全自愿。",
+                                            "https://qr.alipay.com/2m616530twvmfgpjdqdvr3b",
+                                        )
+                                    }
+                                }
+                                Text("关注公众号「野性生长实验室」或小红书 952762990，获取后续适配与更新。",
+                                    Modifier.padding(horizontal = 8.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             Page.DIAGNOSTICS -> {
                                 Group("CarLife") {
                                     Setting(Icons.AutoMirrored.Outlined.ArrowForward, Blue, "仅连接 CarLife", enabled = !state.carLifeRunning && service != null) {
                                         service?.startCarLife()
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.Share, Indigo, "复制全部连接日志", enabled = state.logs.isNotEmpty()) {
+                                        val cm = getSystemService(android.content.ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("CarWithinLogs", state.logs.joinToString("\n")))
+                                        android.widget.Toast.makeText(this@MainActivity, "已复制 ${state.logs.size} 条日志", android.widget.Toast.LENGTH_SHORT).show()
                                     }
                                 }
                                 Group("连接日志") {
@@ -405,7 +557,47 @@ class MainActivity : ComponentActivity() {
                 } else null,
             )
         }
+        supportQr?.let { qr ->
+            AlertDialog(
+                onDismissRequest = { supportQr = null },
+                title = { Text(qr.title) },
+                text = {
+                    Column(
+                        Modifier.heightIn(max = 470.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Image(
+                            painterResource(qr.image),
+                            contentDescription = qr.title,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp),
+                            contentScale = ContentScale.Fit,
+                        )
+                        Text(qr.note, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                confirmButton = {
+                    val url = qr.url
+                    if (url != null) {
+                        TextButton(onClick = { supportQr = null; open(url) }) { Text("打开链接") }
+                    } else {
+                        TextButton(onClick = { supportQr = null }) { Text("完成") }
+                    }
+                },
+                dismissButton = if (qr.url != null) {
+                    { TextButton(onClick = { supportQr = null }) { Text("关闭") } }
+                } else null,
+            )
+        }
     }
+
+    private data class SupportQr(
+        val title: String,
+        val image: Int,
+        val note: String,
+        val url: String?,
+    )
 
     private data class UpdateResult(
         val title: String,
@@ -451,7 +643,7 @@ class MainActivity : ComponentActivity() {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f)) {
                         Text("本机 CarLife", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                        Text("OPPO Car+", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Text("小米 CarWith / OPPO Car+ / 百度 CarLife+", color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall)
                     }
                     if (state.carLifeRunning) TextButton(onClick = fullScreen) { Text("全屏") }
@@ -469,12 +661,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Text(state.source, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!state.carLifeRunning) {
+                    Text("小米手机：先连蓝牙耳机/手表，点击下方启动后进入 CarWith 或百度 CarLife+ → 无线连接 → 开始连接。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Button(
                     onClick = {
                         if (state.carLifeRunning) service.stopCarLife()
                         else {
                             service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
-                            openCarPlus(this@MainActivity, service)
+                            openCarLink(this@MainActivity, service)
                         }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -484,6 +680,18 @@ class MainActivity : ComponentActivity() {
         }
         Group("输出") {
             Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title) { showOutput() }
+            if (state.model.isEasyConn) {
+                Rule()
+                val qrSummary = if (state.qrSsid.isBlank()) "点击扫码提取 Wi-Fi 与 ID"
+                else buildString {
+                    append(state.qrSsid)
+                    if (state.qrModelId.isNotBlank()) append(" · ID ").append(state.qrModelId)
+                }
+                Setting(Icons.Outlined.Search, Blue, "扫码配对仪表", qrSummary) {
+                    launchQrScan()
+                    showOutput()
+                }
+            }
             if (state.carLifeRunning || state.connected || state.outputRunning) {
                 Rule()
                 val status = when {
@@ -499,6 +707,144 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Output(service: ProjectionService, state: ProjectionState) {
         var showModels by remember { mutableStateOf(false) }
+        var showPasteDialog by remember { mutableStateOf(false) }
+        var pasteInput by remember { mutableStateOf("") }
+
+        var ssidInput by remember { mutableStateOf(state.qrSsid) }
+        var pwdInput by remember { mutableStateOf(state.qrPassword) }
+        var macInput by remember { mutableStateOf(state.qrMac) }
+        var modelIdInput by remember { mutableStateOf(state.qrModelId) }
+        var linkModeInput by remember { mutableStateOf(state.qrLinkMode) }
+
+        LaunchedEffect(state.qrSsid, state.qrPassword, state.qrMac, state.qrModelId, state.qrLinkMode) {
+            ssidInput = state.qrSsid
+            pwdInput = state.qrPassword
+            macInput = state.qrMac
+            modelIdInput = state.qrModelId
+            linkModeInput = state.qrLinkMode
+        }
+
+        if (showPasteDialog) {
+            AlertDialog(
+                onDismissRequest = { showPasteDialog = false },
+                title = { Text("粘贴仪表二维码内容") },
+                text = {
+                    OutlinedTextField(
+                        value = pasteInput,
+                        onValueChange = { pasteInput = it },
+                        label = { Text("http://www.carbit.com.cn/...") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val text = pasteInput
+                        showPasteDialog = false
+                        handleQrText(text, autoConnect = false)
+                    }) { Text("提取并填入") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPasteDialog = false }) { Text("取消") }
+                },
+            )
+        }
+
+        if (state.model.isEasyConn) {
+            Group("扫码配对（自动提取密码与 ID）") {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = ::launchQrScan,
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text("扫仪表二维码") }
+                        OutlinedButton(
+                            onClick = {
+                                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString().orEmpty()
+                                pasteInput = clip
+                                showPasteDialog = true
+                            },
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text("粘贴二维码") }
+                    }
+                    OutlinedTextField(
+                        value = ssidInput,
+                        onValueChange = { ssidInput = it },
+                        label = { Text("Wi-Fi / 直连名称 (SSID)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = pwdInput,
+                        onValueChange = { pwdInput = it },
+                        label = { Text("Wi-Fi 密码 (pwd)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = modelIdInput,
+                            onValueChange = { modelIdInput = it },
+                            label = { Text("型号 ID (modelid)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = macInput,
+                            onValueChange = { macInput = it },
+                            label = { Text("仪表 MAC") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.3f),
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val isDirect = linkModeInput == EasyConnQrParser.LinkMode.WIFI_DIRECT
+                        if (isDirect) {
+                            Button(
+                                onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_DIRECT },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                            ) { Text("WLAN 直连") }
+                            OutlinedButton(
+                                onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_AP },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                            ) { Text("车机热点") }
+                        } else {
+                            OutlinedButton(
+                                onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_DIRECT },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                            ) { Text("WLAN 直连") }
+                            Button(
+                                onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_AP },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                            ) { Text("车机热点") }
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            service.saveQrConfig(ssidInput, pwdInput, macInput, modelIdInput, linkModeInput)
+                            connectEasyConnWithPermission(service, linkModeInput)
+                        },
+                        enabled = !state.connected && !state.connecting && ssidInput.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text(if (state.connected) "仪表已连接" else if (state.connecting) "正在连接…" else "保存并连接仪表") }
+                    Text(
+                        "扫码会自动提取名称、密码、MAC 与 ModelID。大阳 VRX150、钱江赛600 等亿连仪表通常选「WLAN 直连」；春风/贝纳利等热点仪表选「车机热点」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
         Group("输出设置") {
             Box {
                 Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title,
@@ -516,9 +862,24 @@ class MainActivity : ComponentActivity() {
             Setting(Icons.Outlined.CheckCircle, Blue, state.connection)
             if (!state.connected && !state.connecting) {
                 Rule()
-                Setting(Icons.Outlined.Search, Blue, "扫描仪表", onClick = ::scan)
+                Setting(Icons.Outlined.Search, Blue, "扫描 P2P 仪表", onClick = ::scan)
+                if (state.model.isEasyConn) {
+                    Rule()
+                    Setting(Icons.Outlined.Refresh, Indigo, "接管当前已连 WLAN 直连") {
+                        if (hasWifiPermission()) service.adoptActiveP2p()
+                        else scan()
+                    }
+                    Rule()
+                    Setting(Icons.Outlined.Refresh, Orange, "接管当前已连系统 Wi-Fi") {
+                        service.adoptCurrentWifi()
+                    }
+                }
                 state.peers.filter { state.model.matches(it.deviceName) }
-                    .sortedBy { it.deviceName.orEmpty() }.forEach { device ->
+                    .sortedWith(compareByDescending<android.net.wifi.p2p.WifiP2pDevice> {
+                        val n = it.deviceName.orEmpty()
+                        (state.qrSsid.isNotBlank() && n.contains(state.qrSsid, ignoreCase = true)) ||
+                            n.startsWith("QJ", ignoreCase = true) || n.startsWith("DIRECT-")
+                    }.thenBy { it.deviceName.orEmpty() }).forEach { device ->
                         Rule()
                         Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo, device.deviceName.orEmpty(), device.deviceAddress.orEmpty()) {
                             service.connect(device)
@@ -532,6 +893,20 @@ class MainActivity : ComponentActivity() {
         }
         Group("投屏") {
             Text(state.output, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)
+            Rule()
+            var showScaleHere by remember { mutableStateOf(false) }
+            Box {
+                Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo, "画面填充模式",
+                    ProjectionService.scaleTitle(state.scale)) { showScaleHere = true }
+                DropdownMenu(showScaleHere, { showScaleHere = false }) {
+                    StreamProfile.Scale.values().forEach { mode ->
+                        DropdownMenuItem(text = { Text(ProjectionService.scaleTitle(mode)) }, onClick = {
+                            service.selectScale(mode)
+                            showScaleHere = false
+                        })
+                    }
+                }
+            }
             Rule()
             if (state.outputRunning) {
                 Setting(ImageVector.vectorResource(R.drawable.ic_stop_screen), Red, "停止仪表投屏") { service.pauseOutput() }
@@ -550,6 +925,11 @@ class MainActivity : ComponentActivity() {
     private fun open(url: String) {
         runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
             .onFailure { android.widget.Toast.makeText(this, "找不到可打开此链接的应用", android.widget.Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun copyText(text: String, label: String) {
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, text))
+        android.widget.Toast.makeText(this, "已复制$label", android.widget.Toast.LENGTH_SHORT).show()
     }
 
 
@@ -572,7 +952,26 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun openCarPlus(activity: Activity, service: ProjectionService) {
+    private fun openCarLink(activity: Activity, service: ProjectionService) {
+        // 1. Xiaomi CarWith open settings / connection entry
+        val miAction = Intent("miui.intent.action.UCAR_CONNECT_SETTINGS")
+        if (runCatching { activity.startActivity(miAction) }.isSuccess) {
+            service.record("已打开小米 CarWith，请进入百度 CarLife 无线连接并点击开始连接")
+            return
+        }
+        val miLauncher = packageManager.getLaunchIntentForPackage("com.miui.carlink")
+        if (miLauncher != null && runCatching { activity.startActivity(miLauncher) }.isSuccess) {
+            service.record("已打开小米 CarWith，请进入百度 CarLife 无线连接并点击开始连接")
+            return
+        }
+        for (pkg in listOf("com.baidu.carlife.xiaomi", "com.baidu.carlife")) {
+            val launcher = packageManager.getLaunchIntentForPackage(pkg)
+            if (launcher != null && runCatching { activity.startActivity(launcher) }.isSuccess) {
+                service.record("已打开百度 CarLife，请点击无线连接并开始连接")
+                return
+            }
+        }
+        // 2. Fallback: OPPO Car+
         val carPlus = "com.oplus.ocar"
         val direct = Intent().setComponent(ComponentName(carPlus, "$carPlus.CarlifeActivity"))
         if (runCatching { activity.startActivity(direct) }.isSuccess) return
@@ -580,7 +979,7 @@ class MainActivity : ComponentActivity() {
         if (menu != null && runCatching { activity.startActivity(menu) }.isSuccess) {
             service.record("已打开 Car+，请进入 CarLife 连接界面")
         } else {
-            service.record("无法直接打开 Car+，请从系统车联界面手动进入 CarLife")
+            service.record("未自动跳转车联页，请手动打开小米 CarWith → 百度 CarLife 无线连接")
         }
     }
 }

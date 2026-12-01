@@ -10,8 +10,8 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
 internal object AndroidUpdates {
-    const val REPO = "https://github.com/xmz28/CarWithin"
-    private const val API = "https://api.github.com/repos/xmz28/CarWithin/releases"
+    const val REPO = "https://github.com/g95809080-cmyk/CarWithin"
+    private const val API = "https://api.github.com/repos/g95809080-cmyk/CarWithin/releases"
     private const val MANIFEST = "update.json"
     private const val DAY = 24 * 60 * 60 * 1000L
     private const val RETRY = 15 * 60 * 1000L
@@ -51,7 +51,8 @@ internal object AndroidUpdates {
     }
 
     suspend fun inspect(): Update? = withContext(Dispatchers.IO) {
-        val latest = JSONObject(read("$API/latest", 1024 * 1024))
+        val latestText = readOptional("$API/latest", 1024 * 1024) ?: return@withContext null
+        val latest = JSONObject(latestText)
         candidate(latest)?.let(::metadata)
     }
 
@@ -106,12 +107,22 @@ internal object AndroidUpdates {
         (0 until length()).map { getJSONObject(it) }.singleOrNull { it.optString("name") == name }
 
     private fun read(address: String, limit: Int): String {
+        return checkNotNull(request(address, limit, false)) { "GitHub 未返回内容" }
+    }
+
+    private fun readOptional(address: String, limit: Int): String? {
+        return request(address, limit, true)
+    }
+
+    private fun request(address: String, limit: Int, allowMissing: Boolean): String? {
         val connection = URL(address).openConnection() as HttpsURLConnection
         connection.connectTimeout = 7000
         connection.readTimeout = 7000
         connection.setRequestProperty("User-Agent", "CarWithin-Android/" + BuildConfig.VERSION_NAME)
         try {
-            check(connection.responseCode == 200) { "GitHub 返回 HTTP " + connection.responseCode }
+            val code = connection.responseCode
+            if (allowMissing && code == 404) return null
+            check(code == 200) { "GitHub 返回 HTTP " + code }
             val bytes = connection.inputStream.use { stream ->
                 val result = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(8192)

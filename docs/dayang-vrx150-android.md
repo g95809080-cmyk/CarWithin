@@ -1,0 +1,98 @@
+# 大阳 VRX150 Android 适配记录
+
+日期：2026-12-02 · 基线：CarWithin Android 1.0.0 + PR #92 · 状态：视频/音频协议已接入，待 VRX150 实车验证
+
+## 目标链路
+
+```
+小米 CarWith / 百度 CarLife+
+        ↓ 本机 CarLife 七通道
+CarWithin Android（预览、缩放、H.264 编码）
+        ↓ EasyConn / PXC
+大阳 VRX150 仪表（10930 探测 + 10922/10921/10920 反向连接）
+```
+
+VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、赛科龙 RT150E 属于同一套 EasyConn/PXC 协议族。CarWithin 不修改亿连骑行 APK，也不依赖 root；它直接把 CarLife 画面按仪表协议送到车机。
+
+## 已做的 Android 适配
+
+- 新增输出项「大阳 VRX150（亿连）」，默认使用 `800×480` CarLife 画布和 25 FPS；实际编码尺寸仍以仪表在 `10921` 上报的宽高为准。
+- 探测包名优先使用 `net.easyconn.carman.easyride`，并保留 `com.cfmoto.*`、本机包名等回退。
+- 身份包回显仪表的 `supportFunction` / `supportFunctionEx`，包名对应亿连骑行时 `versionCode=37`、`appVersionFingerPrint=5.2.0`。
+- 身份包回显仪表上报的 `supportFunction`；仪表带 `supportFunctionEx` 时一并回显。
+- 二维码完整解析官方 `name` / `sn` / `channel` 字段；`name` 作为 Wi-Fi Direct 的设备名参与匹配，`ssid` 仍用于热点模式。
+- 时间同步补上官方字段 `dateTime`，格式为 `dd.MM.yyyy HH:mm:ss:SSS`。
+- 采集配置回包按官方 SDK 规则输出 8 或 9 字节：`supportExtendProtocol=0` 时不附加扩展字节。
+- `wantEncoder=0` 时按官方 SDK 回 `1`；仪表明确给了 1/2/4 时原样回显。
+- 仪表 `wantFps=0` 时，800×480 的 5 寸屏按 25 FPS 兜底，不再落到 30 FPS。
+- 在 P2C 控制通道上补发 `0x000201D0 SWITCH_FRONT`：采集配置回包后一次，首帧后一次。部分亿连仪表不收这个通知就不会从等待页切到投屏页。
+- 未知偶数控制命令的默认应答排除 `0x8000/0x6000` 段和官方例外命令，减少误回包。
+- 启动 CarLife 时优先尝试小米 CarWith，其次尝试 `com.baidu.carlife.xiaomi`、独立版 `com.baidu.carlife`，最后回退 OPPO Car+。
+
+## 首次实车步骤
+
+1. 手机安装测试 APK，授予附近设备、定位、相机和通知权限；小米系统里把 CarWithin 的省电策略设为「无限制」。
+2. 仪表停在带 Wi-Fi 二维码的「手机互联 / 投屏导航」页面，确认页面上的 Wi-Fi 已开启。
+3. CarWithin → 当前输出 → 大阳 VRX150（亿连）→ 扫码配对仪表；如果二维码无法扫描，手动填写 SSID、密码和 MAC，并选择「WLAN 直连」或「车机热点」。
+4. 回到首页点「启动本机 CarLife」，按提示进入小米 CarWith 或百度 CarLife+，选择无线连接并点「开始连接」。
+5. 手机出现 CarLife 画面后回到 CarWithin。日志里应依次出现：
+   - `mDNS 发现 _EasyConn._tcp.` 或 `仪表接受投屏探测`
+   - `仪表身份已验证`
+   - `仪表协商画布：...`
+   - `→ 已发 0x000201d0 SWITCH_FRONT`
+   - `亿连已推送第 1 帧`
+6. 仪表出画后，先在手机端操作导航；触控回传尚未实现。
+
+## 失败时最有用的日志
+
+在 CarWithin 输出页复制全部日志，至少保留以下片段：
+
+- 探测目标 IP、端口、包名，以及 `0x70000011` 的返回 JSON；
+- 仪表回连了哪些端口（10922/10921/10920）；
+- `0x00010010` 里的 `HUID`、`supportFunction`、`sdkVersion`、`pxcVersion`；
+- `10921` 上报的宽高、帧率、编码字段和 `support16`/扩展字段；
+- 是否出现 `SWITCH_FRONT`、首帧长度和关键帧标记；
+- 仪表实际页面（手机互联、等待投屏、黑屏、花屏）和发生时间。
+
+这些信息足以判断是包名、身份、SWITCH_FRONT、尺寸还是编码字段不一致。
+
+## 从亿连骑行 5.2.0 反编译确认的车型适配
+
+工作区里的 `work/apk_decoded` 和 `work/easyride_jadx` 是完整反编译结果。和投屏主链路相关的入口如下：
+
+- `assets/net_easyconn_machinecfg`：官方车机通道表，字段是 `id`、`code`、`is_start_up`、`is_push`、`name`。当前表里有 `KLD02`、`HYTY02`、`HYTY05`、`KY07`、`QD02`、`CL02` 等 23 个通道，没有“大阳 / VRX / DAYANG”字样，也没有可直接对应 VRX150 的本地记录。
+- `assets/ec_dpi.json`：只给 `29610`、`349`、`44502` 三个通道配置了 200 DPI，VRX150 不在其中。
+- `assets/virtualDisplayConfig.properties`：官方自己的虚拟显示默认是 `544×480`、`dpi=132`、`frameInterval=350`、`compressQuality=23`。这是亿连骑行 App 自己的地图/界面显示参数，不是仪表在 PXC 媒体通道里上报的尺寸；CarWithin 仍以 `10921` 的 `0x0010` 报文为准。
+- `net/easyconn/carman/motofun/utils/MotorCustomMadeManager`：真正的车型定制入口。它把二维码里的 `modelid`、`carBrand`、`carModel` POST 到 `https://api.carbit.com.cn/v3.3.3/motor-custom-made.json`，返回 `customer_info`（`android_dpi`、`navi_template`、`motor_switch`、`mirror_image_switch` 等）和 `switch_list`。这些字段用于官方 App 的界面布局和功能开关，不参与 PXC 的 HUID/媒体协商。
+- `net/easyconn/carman/sdk_communication/C2P/ECP_C2P_CLIENT_INFO`：身份包的真实字段和拼包顺序；CarWithin 按实车兼容策略回显 `supportFunction`，并在仪表带 Ex 时一并回显。
+- `net/easyconn/carman/utils/Protocol$ReqConfigCapture` / `RlyConfigCapture`：媒体配置请求固定 32 字节，回包固定 8 字节，只有 `supportExtendProtocol != 0` 时追加第 9 字节；官方把 `wantEncoder=0` 归一为 1。
+
+结论：VRX150 的本地车型表并不存在，官方也是靠仪表二维码里的 `modelid` 走服务端配置。CarWithin 不需要伪造亿连骑行的账号或服务端请求；真正影响投屏的是二维码连接字段和 PXC 报文。等实车日志拿到 VRX150 的 `modelid` / `channel` 后，可以在现在这版上继续加精确预设。
+
+## 上游 Android 现状
+
+截至 2026-12-01，CarWithin 主线的公开版本仍是 iOS 1.0.7；Android 亿连 PXC 由 PR #92 提供，安卓音频/独立 CarLife+ 由 PR #118 提供，两者都还是开放状态。另有 PR #97（凯越 625X，EYLink）和 PR #121（赛科龙 RT150E，亿连 480×720 竖屏）。本工作区是在 PR #92 基础上补 VRX150 预设和协议细节，未改动 iOS 主链路。
+
+## 已知边界
+
+- 还没有 VRX150 实车日志，`800×480` 是 5 寸 TFT 的合理默认值，最终以仪表上报为准。
+- 已并入 PR #118 的最小音频补丁：CarLife MEDIA/TTS 的 PCM 会通过 `AudioTrack` 播放，优先路由到蓝牙 A2DP/BLE、耳机或扬声器。实际路由仍取决于手机系统和当前音频设备。
+- 触控/手把按键回传未实现，所有操作在手机端完成。
+- 小米 CarWith 的入口和后台策略因系统版本而异；如果 CarWith 拉不起来，可安装独立版百度 CarLife+ 作为输入源。
+- 测试包使用 debug 签名，和官方 CarWithin 签名不同，覆盖安装前先卸载旧版。
+
+## 构建产物
+
+- APK：`release/CarWithin-Android-VRX150-debug.apk`
+- 版本：`1.0.8 (5)`，applicationId `com.xmz28.carwithin`
+- 大小：14,051,391 字节
+- SHA-256：`D3F81667D3EDE8A514D37C64544C61B0BABF97ED32966C5BD65B9E12A3B849F3`
+- 版本号高于上游 `1.0.7 (3)`，避免启动时被原作者的更新提示遮住。
+
+## 发布与支持
+
+- 更新检查与 APK：`https://github.com/g95809080-cmyk/CarWithin/releases`
+- 应用内入口：设置 → 关注与支持
+- 微信公众号：野性生长实验室
+- 小红书：952762990
+- 微信赞赏码与支付宝收款码：应用内直接展示二维码
