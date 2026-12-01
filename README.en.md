@@ -2,6 +2,10 @@
 
 **English** · [简体中文](README.md)
 
+> **Wild Growth Lab Android adaptation**
+>
+> This fork is maintained by the WeChat public account "野性生长实验室". Android APKs and updates are published in this fork's [GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases). The iOS project remains upstream [xmz28/CarWithin](https://github.com/xmz28/CarWithin); this fork does not publish iOS IPAs.
+
 [![Platform: iOS 16.0+](https://img.shields.io/badge/iOS-16.0%2B-blue)](#download-and-install) [![Status: released](https://img.shields.io/badge/status-released-brightgreen)](#quick-start) [![Release](https://img.shields.io/github/v/release/xmz28/CarWithin?label=release)](https://github.com/xmz28/CarWithin/releases/latest)
 
 CarWithin runs CarPlay on the same iPhone that generates its interface. Use CarPlay directly on your iPhone for navigation and music, or send the display to a head unit, tablet, computer, or another phone on the local network. A receiving browser can send touch input back to CarPlay.
@@ -18,7 +22,7 @@ CarWithin runs CarPlay on the same iPhone that generates its interface. Use CarP
 
 ### Android
 
-[Download the Android 1.0.0 APK](https://github.com/xmz28/CarWithin/releases/tag/android-v1.0.0) · [Setup and supported dashboards](android/README.en.md)
+[Download the Android APK](https://github.com/g95809080-cmyk/CarWithin/releases) · [Setup and supported dashboards](android/README.en.md) · [Report an issue](https://github.com/g95809080-cmyk/CarWithin/issues)
 
 Android uses the phone’s CarLife integration and has its own dashboard support list. The current release was tested with OPPO Car+ and a Ninebot KZ110 5-inch dashboard.
 
@@ -170,9 +174,9 @@ Cards appear in the phone preview and can be composited into Ninebot 4.3/5/7-inc
 
 ## Feedback, support and contributors
 
-Settings → Feedback & Suggestions opens the [feedback survey](https://v.wjx.cn/vm/e5IX6eZ.aspx). Copy diagnostic logs from Diagnostics and experiments → Logs → Copy logs, and check for unrelated personal information before submitting them.
+For Android problems, open a [GitHub Issue](https://github.com/g95809080-cmyk/CarWithin/issues). Copy diagnostic logs from Settings → Diagnostics and experiments → Copy all connection logs, and check for unrelated personal information before submitting them.
 
-About → Appreciation & Support lists supporters and development/testing contributions; Buy me a coffee provides Alipay and WeChat options. Support is optional and does not affect features, updates or adaptation priorities.
+The Android adaptation is maintained by 野性生长实验室. Support is optional and does not affect features, updates or adaptation priorities.
 
 Development and testing contributions: [yiquchangge1](https://github.com/yiquchangge1) (SE+), [武汉 / yuliang-shuji](https://github.com/yuliang-shuji) (AE2 Pro), [Boos4721](https://github.com/Boos4721) (multi-brand BMS, card layouts, Dianling and Xiaoha), [扫毒单位 / SDDW007](https://github.com/SDDW007) (CFMOTO), [ranchen-love](https://github.com/ranchen-love) (CFMOTO 5-inch), [飞扬大大 / F31C-73BD](https://github.com/F31C-73BD) (ZEEHO AE4i Pro+).
 
@@ -191,7 +195,7 @@ Development and testing contributions: [yiquchangge1](https://github.com/yiqucha
 - **The page will not open.** Check that CarPlay is running and the local receiver page is enabled. Confirm that the devices can reach each other and try the HTTP address first. If HTTPS shows a certificate error, follow the setup steps on the receiving device.
 - **The page connects but shows no picture.** Try a different browser, H.264, a lower resolution, or a lower frame rate. X Browser played HTTP and HTTPS on a Redmi K30 5G in testing. Chrome 109 on the same device showed an H.265 decoding error. If switching pages exhausts the hardware decoder, restart the browser and try again.
 - **The picture plays without sound.** Select Wi-Fi audio in the app, restart CarPlay, and use the browser's enable-audio button if it appears. Check the volume on the receiving device.
-- **Check your version or report a problem.** Open **Settings → About** for the installed version, update check, and release history. For a bug report, include the device models, OS and browser versions, HTTP or HTTPS, codec and resolution, and any relevant lines from the app's diagnostic log. [Report an issue](https://github.com/xmz28/CarWithin/issues)
+- **Check your version or report a problem.** Open **Settings → About** for the installed version, update check, and release history. For a bug report, include the device models, OS and browser versions, HTTP or HTTPS, codec and resolution, and any relevant lines from the app's diagnostic log. [Report an issue](https://github.com/g95809080-cmyk/CarWithin/issues)
 
 ## How it works and license
 
@@ -202,17 +206,25 @@ CarWithin is based on tds-car-kit. The combined distribution is licensed under A
 
 ## Author and support
 
-### ☕ Buy me a coffee
+### Follow Wild Growth Lab
 
-CarWithin started as a small side project. Thank you to everyone who shared their experience and helped me spot device compatibility and display issues. If CarWithin has been useful to you, you're welcome to buy me a coffee to support ongoing development, testing, and maintenance.
+- WeChat public account: **野性生长实验室**
+- Xiaohongshu: **952762990** · [Open the Xiaohongshu profile](http://xhslink.com/m/5LCFi3p9du6)
+
+| Xiaohongshu QR code |
+| :---: |
+| <img src="docs/support/xiaohongshu.png" alt="Xiaohongshu QR code" width="156"> |
+| [View the full-size Xiaohongshu QR code](docs/support/xiaohongshu.png) |
+
+### ☕ Support this fork
+
+The Android adaptation is maintained by 野性生长实验室; the iOS upstream project is maintained by [xmz28](https://github.com/xmz28). If this fork has been useful to you, you're welcome to support ongoing development, testing, and maintenance.
 
 | Alipay QR code | WeChat appreciation code |
 | :---: | :---: |
 | <img src="docs/support/alipay.png" alt="Alipay QR code" width="156"> | <img src="docs/support/wechat.png" alt="WeChat appreciation code" width="156"> |
-| [Open the Alipay link](https://qr.alipay.com/fkx16608y1puemmltuocze0) | [View the full-size WeChat code](docs/support/wechat.png) |
+| [Open the Alipay link](https://qr.alipay.com/2m616530twvmfgpjdqdvr3b) | [View the full-size WeChat code](docs/support/wechat.png) |
 
 Contributions are entirely optional. Downloads, features, and updates are available to everyone. Starring the project, sharing it, and reporting issues are also ways to help.
 
-[Follow the author on Douyin](https://v.douyin.com/x64M2NbYj0A/)
-
-Copyright © 2026 xmz28
+Copyright © 2026 野性生长实验室
