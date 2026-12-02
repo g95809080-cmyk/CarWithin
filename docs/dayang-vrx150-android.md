@@ -1,6 +1,6 @@
 # 大阳 VRX150 Android 适配记录
 
-日期：2026-12-02 · 基线：CarWithin Android 1.0.0 + PR #92 · 状态：视频/音频协议与 BLE 首次配网已接入，待 VRX150 实车验证
+日期：2026-12-02 · 基线：CarWithin Android 1.0.0 + PR #92 · 状态：视频/音频协议、BLE 首次配网与手机热点自动发现已接入，待 VRX150 实车验证
 
 ## 目标链路
 
@@ -22,7 +22,10 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 - 身份包回显仪表上报的 `supportFunction`；仪表带 `supportFunctionEx` 时一并回显。
 - 二维码完整解析官方 `name` / `sn` / `channel` 字段；`name` 作为 Wi-Fi Direct 的设备名参与匹配，`ssid` 仍用于热点模式。
 - 兼容 `action & 0x80` 的 BLE Net 配网码：这类码可能只有 `modelid/sn/action/bm`，没有 `ssid/name/pwd`。`bm` 单独保存为蓝牙地址，不作为 WLAN 直连 MAC。
-- 首次连接不再要求用户先去亿连骑行手动建网。CarWithin 会按 `bm` 连接仪表 GATT，发送 PhoneInfo，解析建网通知；VRX150 的 `status=1 / mode=8` 会进入 WLAN 直连发现并连接仪表。仪表仍要求手机热点时会给出明确提示。
+- 首次连接不再要求用户先去亿连骑行手动建网。CarWithin 会按 `bm` 连接仪表 GATT，发送 PhoneInfo，解析建网通知；`status=1 / mode=8` 会进入 WLAN 直连发现，`status=2` 会创建手机本地热点并通过 `0x52` 把 SSID、密码和认证方式发给仪表。
+- 手机热点模式下，CarWithin 在启动热点前记录所有网络接口名，启动后轮询新出现的 Wi-Fi AP 接口和 IPv4 地址；确认真实热点地址前不会发送 `0x52`。找不到独立 AP 接口时明确失败，不猜测 Wi-Fi 客户端或其他接口。
+- 仪表加入热点后会通过 `0x53` 回报 `ip` 和 `mask`；CarWithin 要求地址先落在已发现 AP 的真实前缀内，`0x53` 掩码只能进一步收窄范围。PXC 探测和正式投屏都绑定该 AP 地址，不再使用 `0.0.0.0`，回连来源也必须等于已确认仪表地址。
+- 重复 `0x53` 会按 IP 和掩码合并去重，新候选优先；换码、停止或取消时关闭当前探测 socket，旧批次不会阻塞下一次配网。
 - BLE 配网结果与二维码、投屏会话和操作代次绑定。换码、停止 CarLife、超时或取消后，旧仪表迟到的通知不会重新建网或出画。
 - 时间同步补上官方字段 `dateTime`，格式为 `dd.MM.yyyy HH:mm:ss:SSS`。
 - 采集配置回包按官方 SDK 规则输出 8 或 9 字节：`supportExtendProtocol=0` 时不附加扩展字节。
@@ -40,7 +43,8 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 4. 回到首页点「启动本机 CarLife」，按提示进入小米 CarWith 或百度 CarLife+，选择无线连接并点「开始连接」。
 5. 手机出现 CarLife 画面后回到 CarWithin。日志里应依次出现：
    - `正在连接仪表蓝牙` 或 `仪表支持蓝牙建网`
-   - `仪表要求 WLAN 直连，开始发现 P2P`
+   - `仪表要求 WLAN 直连，开始发现 P2P`，或 `手机热点已创建` / `发送 0x52 手机热点参数`
+   - `收到 0x53 车机网络` 和仪表热点 IP
    - `mDNS 发现 _EasyConn._tcp.` 或 `仪表接受投屏探测`
    - `仪表身份已验证`
    - `仪表协商画布：...`
@@ -89,9 +93,9 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 ## 构建产物
 
 - APK：`release/CarWithin-Android-VRX150-debug.apk`
-- 版本：`1.0.10 (7)`，applicationId `com.xmz28.carwithin`
-- 大小：14,198,979 字节
-- SHA-256：`58C1F1775DCF6BD4480622A28556E9FCA09CD66904AD448FB3FE6890BB58DD91`
+- 版本：`1.0.11 (8)`，applicationId `com.xmz28.carwithin`
+- 大小：14,215,363 字节
+- SHA-256：`2F878A530D2649FEC2299A5C673E90CED70FBB5BAC3DCC52057D338E3735B32C`
 - 版本号高于上游 `1.0.7 (3)`，避免启动时被原作者的更新提示遮住。
 
 ## 发布与支持

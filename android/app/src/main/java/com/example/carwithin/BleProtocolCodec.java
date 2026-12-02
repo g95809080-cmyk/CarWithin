@@ -1,6 +1,7 @@
 package com.example.carwithin;
 
 import com.google.gson.JsonElement;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -34,6 +35,14 @@ public final class BleProtocolCodec {
 
     public record BuildNetStatus(int status, CarNetDevice device) {}
 
+    public record CarEndpoint(String name, String ip, String mask) {}
+
+    public record CarNetInfo(int count, List<CarEndpoint> endpoints) {
+        public CarEndpoint firstEndpoint() {
+            return endpoints == null || endpoints.isEmpty() ? null : endpoints.get(0);
+        }
+    }
+
     public static byte[] frame(int command, byte[] payload) {
         if (command < 0 || command > 0xFF) {
             throw new IllegalArgumentException("command out of range");
@@ -57,6 +66,24 @@ public final class BleProtocolCodec {
         JsonObject object = new JsonObject();
         object.addProperty("phoneType", 0);
         object.addProperty("phoneID", phoneId == null ? "" : phoneId);
+        return object.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static byte[] phoneApInfoPayload(
+            String ssid,
+            String password,
+            String auth,
+            String mac,
+            String ip
+    ) {
+        JsonObject object = new JsonObject();
+        object.addProperty("ssid", ssid == null ? "" : ssid);
+        object.addProperty("pwd", password == null ? "" : password);
+        object.addProperty("auth", auth == null || auth.isBlank() ? "WPA2" : auth);
+        object.addProperty("mac", mac == null ? "" : mac);
+        if (ip != null && !ip.isBlank()) {
+            object.addProperty("ip", ip);
+        }
         return object.toString().getBytes(StandardCharsets.UTF_8);
     }
 
@@ -87,6 +114,39 @@ public final class BleProtocolCodec {
 
     public static String carNetInfoJson(byte[] payload) {
         return text(payload);
+    }
+
+    public static CarNetInfo parseCarNetInfo(byte[] payload) {
+        JsonObject root = JsonParser.parseString(text(payload)).getAsJsonObject();
+        int count = integer(root, "cnt") == null ? 0 : integer(root, "cnt");
+        JsonElement rawData = root.get("data");
+        JsonArray array = rawData != null && rawData.isJsonArray()
+                ? rawData.getAsJsonArray() : new JsonArray();
+        List<CarEndpoint> endpoints = new ArrayList<>();
+        for (JsonElement element : array) {
+            if (element == null || !element.isJsonObject()) {
+                continue;
+            }
+            JsonObject item = element.getAsJsonObject();
+            endpoints.add(new CarEndpoint(
+                    string(item, "name"),
+                    string(item, "ip"),
+                    string(item, "mask")
+            ));
+        }
+        return new CarNetInfo(count, endpoints);
+    }
+
+    public static boolean isIpv4(String value) {
+        String ip = value == null ? "" : value.trim();
+        if (!ip.matches("\\d{1,3}(?:\\.\\d{1,3}){3}")
+                || ip.equals("0.0.0.0") || ip.startsWith("127.")) {
+            return false;
+        }
+        for (String part : ip.split("\\.")) {
+            if (Integer.parseInt(part) > 255) return false;
+        }
+        return true;
     }
 
     private static String text(byte[] payload) {

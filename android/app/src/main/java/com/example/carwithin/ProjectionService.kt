@@ -22,6 +22,8 @@ import com.example.carwithin.vendor.media.H264Decoder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.net.Inet4Address
+import java.net.Socket
 import java.util.concurrent.Executors
 
 internal data class ProjectionState(
@@ -62,6 +64,12 @@ class ProjectionService : Service() {
         val owner: CarLifeSession?,
     )
 
+    private data class HotspotCandidate(
+        val route: P2pController.Route,
+        val carIp: String,
+        val mask: String,
+    )
+
     internal inner class LocalBinder : Binder() {
         val service get() = this@ProjectionService
     }
@@ -69,6 +77,7 @@ class ProjectionService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val receiver = Executors.newSingleThreadExecutor()
     private val sender = Executors.newSingleThreadExecutor()
+    private val probeExecutor = Executors.newSingleThreadExecutor()
     private val mutableState = MutableStateFlow(ProjectionState())
     internal val state = mutableState.asStateFlow()
     private val preview = VideoPreview()
@@ -76,9 +85,17 @@ class ProjectionService : Service() {
     private lateinit var p2p: P2pController
     private lateinit var wifiAp: WifiApConnector
     private var bleProvisioner: BleNetProvisioner? = null
+    private var phoneHotspot: PhoneHotspotController? = null
+    private val hotspotProbeSocketLock = Any()
+    private var hotspotProbeToken: Int = 0
+    private var hotspotProbeSocketToken: Int = 0
+    private var hotspotProbeRunning: Boolean = false
+    private var hotspotProbeSocket: Socket? = null
+    private var hotspotProbeCandidates: LinkedHashMap<String, HotspotCandidate> = LinkedHashMap()
     private var bleProvisioningQrKey: String = ""
     private var bleProvisioningGeneration: Int = 0
     private var bleProvisioningSession: CarLifeSession? = null
+    private var bleHandedOffToP2p: Boolean = false
     private var bleFallbackQrKey: String = ""
     private var bleFallbackSession: CarLifeSession? = null
     private var bleFallbackArmed: Boolean = false
@@ -143,16 +160,20 @@ class ProjectionService : Service() {
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
             override fun peers(peers: List<WifiP2pDevice>) = mutableState.update { it.copy(peers = peers) }
-            override fun route(next: P2pController.Route?) = onRouteChanged(next)
+            override fun route(next: P2pController.Route?) = onRouteChanged(next, "p2p")
             override fun connectionStatus(message: String, connecting: Boolean) {
+                if (bleOrHotspotActive()) return
                 mutableState.update { it.copy(connection = message, connecting = connecting) }
             }
-            override fun connectionFailed(message: String) = onP2pConnectionFailed(message)
+            override fun connectionFailed(message: String) {
+                if (!bleOrHotspotActive()) onP2pConnectionFailed(message)
+            }
         })
         wifiAp = WifiApConnector(this, object : WifiApConnector.Listener {
             override fun log(message: String) = record(message)
-            override fun route(next: P2pController.Route?) = onRouteChanged(next)
+            override fun route(next: P2pController.Route?) = onRouteChanged(next, "ap")
             override fun status(message: String, connecting: Boolean) {
+                if (bleOrHotspotActive()) return
                 mutableState.update { it.copy(connection = message, connecting = connecting) }
             }
         })
@@ -190,6 +211,11 @@ class ProjectionService : Service() {
     }
 
     private fun onP2pConnectionFailed(message: String) {
+        if (bleHandedOffToP2p) {
+            bleHandedOffToP2p = false
+            bleProvisioningQrKey = ""
+            bleProvisioningSession = null
+        }
         val current = state.value
         if (!bleFallbackArmed || bleFallbackQrKey != current.qrIdentityKey) return
         val owner = bleFallbackSession
@@ -211,9 +237,191 @@ class ProjectionService : Service() {
         bleProvisioningGeneration++
         bleProvisioner?.close()
         bleProvisioner = null
+        closePhoneHotspot()
+        bleHandedOffToP2p = false
         bleProvisioningQrKey = ""
         bleProvisioningSession = null
     }
+
+    private fun closePhoneHotspot() {
+        cancelHotspotProbe()
+        phoneHotspot?.close()
+        phoneHotspot = null
+    }
+
+    private fun hotspotProbeSessionCurrent(
+        generation: Int,
+        qrKey: String,
+        provisioner: BleNetProvisioner,
+        hotspot: PhoneHotspotController,
+    ): Boolean =
+        generation == bleProvisioningGeneration &&
+            state.value.qrIdentityKey == qrKey &&
+            bleProvisioner === provisioner &&
+            phoneHotspot === hotspot
+
+    private fun beginHotspotProbe(
+        candidates: List<HotspotCandidate>,
+        generation: Int,
+        qrKey: String,
+        provisioner: BleNetProvisioner,
+        hotspot: PhoneHotspotController,
+        name: String,
+    ) {
+        val merged = LinkedHashMap<String, HotspotCandidate>()
+        candidates.forEach { merged[it.route.remote().hostAddress.orEmpty()] = it }
+        synchronized(hotspotProbeSocketLock) {
+            hotspotProbeCandidates.values.forEach {
+                merged.putIfAbsent(it.route.remote().hostAddress.orEmpty(), it)
+            }
+        }
+        val previous = synchronized(hotspotProbeSocketLock) {
+            if (hotspotProbeRunning) LinkedHashMap(hotspotProbeCandidates) else null
+        }
+        val unchanged = previous != null &&
+            merged.keys == previous.keys &&
+            merged.values.map { it.carIp to it.mask }.toSet() ==
+            previous.values.map { it.carIp to it.mask }.toSet()
+        synchronized(hotspotProbeSocketLock) {
+            hotspotProbeCandidates = merged
+        }
+        if (unchanged) return
+
+        hotspotProbeToken++
+        val token = hotspotProbeToken
+        closeHotspotProbeSocket()
+        hotspotProbeRunning = true
+        probeExecutor.execute {
+            val cancellation = object : EasyConnPxcConnection.ProbeCancellation {
+                override fun isCancelled(): Boolean =
+                    token != hotspotProbeToken ||
+                        !hotspotProbeSessionCurrent(generation, qrKey, provisioner, hotspot)
+
+                override fun onSocket(socket: Socket?) {
+                    synchronized(hotspotProbeSocketLock) {
+                        if (socket == null) {
+                            if (hotspotProbeSocketToken == token) {
+                                hotspotProbeSocket = null
+                                hotspotProbeSocketToken = 0
+                            }
+                        } else if (isCancelled()) {
+                            runCatching { socket.close() }
+                        } else {
+                            hotspotProbeSocket = socket
+                            hotspotProbeSocketToken = token
+                        }
+                    }
+                }
+            }
+            var accepted: HotspotCandidate? = null
+            var acceptedLocal: Inet4Address? = null
+            var lastError = ""
+            val attempted = HashSet<String>()
+            while (true) {
+                if (cancellation.isCancelled()) break
+                val candidate = nextHotspotCandidate(attempted) ?: break
+                attempted.add(candidate.route.remote().hostAddress.orEmpty())
+                val local = runCatching {
+                    EasyConnPxcConnection.probePxcLocal(candidate.route, 10930, cancellation)
+                }.onFailure { lastError = it.message.orEmpty() }
+                    .getOrNull()
+                if (local != null && hotspot.isConfirmedProbeAddress(
+                        candidate.carIp,
+                        candidate.mask,
+                        local,
+                    )
+                ) {
+                    accepted = candidate
+                    acceptedLocal = local
+                    break
+                }
+                if (local != null) {
+                    lastError = "候选 ${candidate.carIp} 的 PXC 应答来自非热点接口 $local"
+                }
+            }
+            val selected = accepted
+            val selectedLocal = acceptedLocal
+            main.post {
+                if (token != hotspotProbeToken ||
+                    !hotspotProbeSessionCurrent(generation, qrKey, provisioner, hotspot)
+                ) {
+                    return@post
+                }
+                hotspotProbeRunning = false
+                synchronized(hotspotProbeSocketLock) {
+                    hotspotProbeCandidates.clear()
+                }
+                if (selected == null || selectedLocal == null) {
+                    record(
+                        if (lastError.isNotBlank()) {
+                            "仪表热点 PXC 探测失败：$lastError"
+                        } else {
+                            "仪表热点地址均未响应 EasyConn 10930"
+                        }
+                    )
+                    return@post
+                }
+                val confirmed = runCatching {
+                    hotspot.confirmedRoute(
+                        selected.carIp,
+                        selected.mask,
+                        selectedLocal,
+                        name,
+                    )
+                }.onFailure {
+                    record("无法确认手机热点范围：${it.message}")
+                }.getOrNull() ?: return@post
+                beginConnection(true, "hotspot")
+                mutableState.update {
+                    it.copy(
+                        connection = "仪表已加入手机热点，正在建立投屏…",
+                        connecting = true,
+                    )
+                }
+                record(
+                    "仪表热点 PXC 探测通过：${confirmed.remote().hostAddress}" +
+                        "（本机 ${confirmed.local().hostAddress}，子网 ${selected.carIp}/${selected.mask}）"
+                )
+                cancelHotspotProbe()
+                provisioner.completePhoneHotspot()
+                bleProvisioner = null
+                bleProvisioningQrKey = ""
+                bleProvisioningSession = null
+                onRouteChanged(confirmed, "hotspot")
+            }
+        }
+    }
+
+    private fun nextHotspotCandidate(attempted: Set<String>): HotspotCandidate? =
+        synchronized(hotspotProbeSocketLock) {
+            hotspotProbeCandidates.values.firstOrNull {
+                it.route.remote().hostAddress.orEmpty() !in attempted
+            }
+        }
+
+    private fun closeHotspotProbeSocket() {
+        val socket = synchronized(hotspotProbeSocketLock) {
+            val current = hotspotProbeSocket
+            hotspotProbeSocket = null
+            hotspotProbeSocketToken = 0
+            current
+        }
+        runCatching { socket?.close() }
+    }
+
+    private fun cancelHotspotProbe() {
+        hotspotProbeToken++
+        hotspotProbeRunning = false
+        synchronized(hotspotProbeSocketLock) {
+            hotspotProbeCandidates.clear()
+        }
+        closeHotspotProbeSocket()
+    }
+
+    private fun bleOrHotspotActive(): Boolean =
+        bleProvisioner != null ||
+                (bleProvisioningQrKey.isNotBlank() && !bleHandedOffToP2p) ||
+                phoneHotspot != null
 
     private fun hasBlePermission(): Boolean {
         if (Build.VERSION.SDK_INT < 31) return true
@@ -280,13 +488,15 @@ class ProjectionService : Service() {
     }
 
     private fun cancelBleProvisioningForQrChange() {
-        val active = bleProvisioner != null || bleProvisioningQrKey.isNotBlank()
+        val hotspotRoute = routeTransport == "hotspot"
+        val active = bleProvisioner != null || bleProvisioningQrKey.isNotBlank() ||
+                phoneHotspot != null || hotspotRoute
         clearBleFallback()
         cancelBlePermissionRequest()
         if (!active) return
         closeBleProvisioning()
         clearPendingConnection()
-        p2p.disconnect()
+        if (hotspotRoute) onRouteChanged(null, "hotspot") else p2p.disconnect()
         val message = "二维码已更换，已取消旧仪表的蓝牙配网"
         record(message)
         mutableState.update {
@@ -294,10 +504,25 @@ class ProjectionService : Service() {
         }
     }
 
-    private fun onRouteChanged(next: P2pController.Route?) {
+    private fun onRouteChanged(next: P2pController.Route?, sourceTransport: String = "") {
         val current = state.value
+        if (next == null && sourceTransport.isNotBlank()) {
+            val provisioning = bleOrHotspotActive()
+            val activeHotspotRoute = route != null && routeTransport == "hotspot"
+            val otherActiveRoute = route != null && routeTransport.isNotBlank() &&
+                    sourceTransport != routeTransport
+            if (sourceTransport != "hotspot" && (provisioning || activeHotspotRoute)) {
+                record("忽略 $sourceTransport 的旧链路断开，手机热点仍在准备或使用中")
+                return
+            }
+            if (otherActiveRoute) {
+                record("忽略 $sourceTransport 的旧链路断开，当前仍是 $routeTransport")
+                return
+            }
+        }
         if (next == null) {
             if (route != null) stopOutput()
+            closePhoneHotspot()
             route = null
             routeQrKey = ""
             routeTransport = ""
@@ -332,7 +557,13 @@ class ProjectionService : Service() {
             clearBleFallback()
             val transport = pendingTransport
             clearPendingConnection()
-            main.post { if (transport == "ap") wifiAp.disconnect() else p2p.disconnect() }
+            main.post {
+                when (transport) {
+                    "ap" -> wifiAp.disconnect()
+                    "hotspot" -> closePhoneHotspot()
+                    else -> p2p.disconnect()
+                }
+            }
             return
         }
 
@@ -359,10 +590,11 @@ class ProjectionService : Service() {
         routeTransport = transport
         bleProvisioningQrKey = ""
         bleProvisioningSession = null
+        bleHandedOffToP2p = false
         clearBleFallback()
         cancelBlePermissionRequest()
         val key = current.model.name
-        if (current.model.isEasyConn && RouteBindingPolicy.shouldSaveBinding(
+        if (transport != "hotspot" && current.model.isEasyConn && RouteBindingPolicy.shouldSaveBinding(
                 true, isNewRequest, current.qrIdentityKey, sessionKey,
             )) {
             settings.edit()
@@ -726,12 +958,13 @@ class ProjectionService : Service() {
 
         closeBleProvisioning()
         clearBleFallback()
-        p2p.disconnect()
-        wifiAp.disconnect()
         val qrKey = current.qrIdentityKey
         val generation = ++bleProvisioningGeneration
+        bleHandedOffToP2p = false
         bleProvisioningQrKey = qrKey
         bleProvisioningSession = ownerSession
+        p2p.disconnect()
+        wifiAp.disconnect()
         mutableState.update {
             it.copy(
                 connected = false,
@@ -756,6 +989,7 @@ class ProjectionService : Service() {
                         provisioner?.close()
                         return
                     }
+                    closePhoneHotspot()
                     val name = device.name().trim()
                         .ifBlank { device.ssid().trim() }
                         .ifBlank { state.value.qrPeerName.trim() }
@@ -795,7 +1029,137 @@ class ProjectionService : Service() {
                         return
                     }
                     beginConnection(true, "p2p")
+                    bleHandedOffToP2p = true
                     bleProvisioner = null
+                }
+
+                override fun onPhoneHotspotRequired() {
+                    if (generation != bleProvisioningGeneration ||
+                        state.value.qrIdentityKey != qrKey ||
+                        bleProvisioner !== provisioner
+                    ) {
+                        return
+                    }
+                    closePhoneHotspot()
+                    lateinit var controller: PhoneHotspotController
+                    controller = PhoneHotspotController(
+                        this@ProjectionService,
+                        object : PhoneHotspotController.Listener {
+                            override fun log(message: String) {
+                                if (generation == bleProvisioningGeneration &&
+                                    state.value.qrIdentityKey == qrKey &&
+                                    bleProvisioner === provisioner &&
+                                    phoneHotspot === controller
+                                ) {
+                                    record(message)
+                                }
+                            }
+
+                            override fun ready(credentials: PhoneHotspotController.Credentials) {
+                                if (generation != bleProvisioningGeneration ||
+                                    state.value.qrIdentityKey != qrKey ||
+                                    bleProvisioner !== provisioner ||
+                                    phoneHotspot !== controller
+                                ) {
+                                    controller.close()
+                                    return
+                                }
+                                provisioner?.providePhoneHotspot(
+                                    credentials.ssid(),
+                                    credentials.password(),
+                                    credentials.auth(),
+                                )
+                                mutableState.update {
+                                    it.copy(
+                                        connection = "手机热点已开启，等待仪表加入…",
+                                        connecting = true,
+                                    )
+                                }
+                            }
+
+                            override fun failed(message: String) {
+                                if (generation != bleProvisioningGeneration ||
+                                    state.value.qrIdentityKey != qrKey ||
+                                    phoneHotspot !== controller
+                                ) {
+                                    controller.close()
+                                    return
+                                }
+                                if (route != null && routeTransport == "hotspot") {
+                                    record("手机热点已断开：$message")
+                                    onRouteChanged(null, "hotspot")
+                                } else {
+                                    closeBleProvisioning()
+                                    record("手机热点配网失败：$message")
+                                }
+                                mutableState.update {
+                                    it.copy(connecting = false, connection = message, output = message)
+                                }
+                            }
+                        },
+                    )
+                    phoneHotspot = controller
+                    controller.start()
+                }
+
+                override fun onCarNetInfo(info: BleProtocolCodec.CarNetInfo) {
+                    if (generation != bleProvisioningGeneration ||
+                        state.value.qrIdentityKey != qrKey ||
+                        bleProvisioner !== provisioner ||
+                        phoneHotspot == null
+                    ) {
+                        provisioner?.close()
+                        return
+                    }
+                    val activeProvisioner = provisioner ?: return
+                    val hotspot = phoneHotspot ?: return
+                    val name = state.value.qrSn.trim()
+                        .ifBlank { state.value.qrPeerName.trim() }
+                        .ifBlank { "EasyConn" }
+                    val candidates = info.endpoints()
+                        .filter { BleProtocolCodec.isIpv4(it.ip()) }
+                        .mapNotNull { endpoint ->
+                            if (!hotspot.canRouteCandidate(endpoint.ip(), endpoint.mask())) {
+                                record(
+                                    "忽略仪表热点地址 ${endpoint.ip()}/${endpoint.mask()}：" +
+                                        "不在已确认热点子网"
+                                )
+                                return@mapNotNull null
+                            }
+                            runCatching {
+                                HotspotCandidate(
+                                    hotspot.probeRoute(endpoint.ip(), name),
+                                    endpoint.ip(),
+                                    endpoint.mask(),
+                                )
+                            }
+                                .onFailure {
+                                    record("忽略仪表热点地址 ${endpoint.ip()}：${it.message}")
+                                }
+                                .getOrNull()
+                        }
+                    if (candidates.isEmpty()) {
+                        record("仪表已加入手机热点，但 0x53 地址均不在已确认热点子网")
+                        return
+                    }
+                    record(
+                        "收到 0x53 仪表地址：" +
+                            candidates.joinToString { "${it.carIp}/${it.mask}" }
+                    )
+                    mutableState.update {
+                        it.copy(
+                            connection = "正在确认仪表热点地址…",
+                            connecting = true,
+                        )
+                    }
+                    beginHotspotProbe(
+                        candidates,
+                        generation,
+                        qrKey,
+                        activeProvisioner,
+                        hotspot,
+                        name,
+                    )
                 }
 
                 override fun onError(message: String) {
@@ -806,6 +1170,7 @@ class ProjectionService : Service() {
                         provisioner?.close()
                         return
                     }
+                    closePhoneHotspot()
                     bleProvisioner = null
                     bleProvisioningQrKey = ""
                     bleProvisioningSession = null
@@ -837,6 +1202,7 @@ class ProjectionService : Service() {
         closeBleProvisioning()
         clearBleFallback()
         cancelBlePermissionRequest()
+        if (routeTransport == "hotspot") onRouteChanged(null, "hotspot")
         p2p.disconnect()
         wifiAp.disconnect()
     }
@@ -985,6 +1351,10 @@ class ProjectionService : Service() {
             mutableState.update { it.copy(output = "投屏已停止") }
         }
         session.close()
+        if (routeTransport == "hotspot") {
+            closePhoneHotspot()
+            onRouteChanged(null, "hotspot")
+        }
         mutableState.update { it.copy(carLifeRunning = false, source = message) }
         record(message)
         releaseForegroundIfIdle()
@@ -1119,6 +1489,7 @@ class ProjectionService : Service() {
         wifiAp.close()
         receiver.shutdownNow()
         sender.shutdown()
+        probeExecutor.shutdownNow()
         main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }

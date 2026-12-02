@@ -34,6 +34,83 @@ public class BleProtocolCodecTest {
     }
 
     @Test
+    public void encodesPhoneApInfoForHotspotProvisioning() {
+        String json = new String(
+                BleProtocolCodec.phoneApInfoPayload(
+                        "DIRECT-xy-custom",
+                        "11111111",
+                        "WPA2",
+                        "",
+                        ""
+                ),
+                StandardCharsets.UTF_8
+        );
+
+        assertEquals(
+                "{\"ssid\":\"DIRECT-xy-custom\",\"pwd\":\"11111111\","
+                        + "\"auth\":\"WPA2\",\"mac\":\"\"}",
+                json
+        );
+    }
+
+    @Test
+    public void phoneApInfoIncludesOptionalPhoneAddress() {
+        String json = new String(
+                BleProtocolCodec.phoneApInfoPayload("AP", "12345678", "WPA2", "", "192.168.49.1"),
+                StandardCharsets.UTF_8
+        );
+
+        assertTrue(json.contains("\"ip\":\"192.168.49.1\""));
+    }
+
+    @Test
+    public void framesPhoneApInfoWithCommand52() {
+        byte[] packet = BleProtocolCodec.frame(
+                BleProtocolCodec.COMMAND_PHONE_AP_INFO,
+                BleProtocolCodec.phoneApInfoPayload("AP", "12345678", "WPA2", "", "")
+        );
+
+        assertEquals(0x52, packet[1] & 0xFF);
+        assertEquals(0x0A, packet[packet.length - 1] & 0xFF);
+    }
+
+    @Test
+    public void parsesCarNetworkNotification() {
+        String json = "{\"cnt\":1,\"data\":[{\"name\":\"VRX150\","
+                + "\"ip\":\"192.168.49.2\",\"mask\":\"255.255.255.0\"}]}";
+
+        BleProtocolCodec.CarNetInfo info = BleProtocolCodec.parseCarNetInfo(
+                json.getBytes(StandardCharsets.UTF_8)
+        );
+
+        assertEquals(1, info.count());
+        assertEquals(1, info.endpoints().size());
+        assertEquals("VRX150", info.firstEndpoint().name());
+        assertEquals("192.168.49.2", info.firstEndpoint().ip());
+        assertEquals("255.255.255.0", info.firstEndpoint().mask());
+    }
+
+    @Test
+    public void emptyCarNetworkNotificationHasNoEndpoint() {
+        BleProtocolCodec.CarNetInfo info = BleProtocolCodec.parseCarNetInfo(
+                "{\"cnt\":0,\"data\":[]}".getBytes(StandardCharsets.UTF_8)
+        );
+
+        assertEquals(0, info.count());
+        assertTrue(info.endpoints().isEmpty());
+        assertEquals(null, info.firstEndpoint());
+    }
+
+    @Test
+    public void validatesIpv4Endpoints() {
+        assertTrue(BleProtocolCodec.isIpv4("192.168.49.2"));
+        assertFalse(BleProtocolCodec.isIpv4("192.168.49.999"));
+        assertFalse(BleProtocolCodec.isIpv4("0.0.0.0"));
+        assertFalse(BleProtocolCodec.isIpv4("127.0.0.1"));
+        assertFalse(BleProtocolCodec.isIpv4(""));
+    }
+
+    @Test
     public void reassemblesSplitNotificationAndMultipleFrames() {
         byte[] first = BleProtocolCodec.frame(
                 BleProtocolCodec.COMMAND_CLIENT_INFO,

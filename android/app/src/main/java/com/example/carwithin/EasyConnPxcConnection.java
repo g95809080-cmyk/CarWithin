@@ -31,6 +31,11 @@ import javax.crypto.Cipher;
 final class EasyConnPxcConnection implements AutoCloseable {
     record CaptureConfig(int width, int height, int fps, int encoder, byte extFlag) {}
     private record NsdEndpoint(Inet4Address address, int port, String packageName) {}
+    private record ProbeResult(boolean accepted, String detail, Inet4Address localAddress) {}
+    interface ProbeCancellation {
+        boolean isCancelled();
+        void onSocket(Socket socket);
+    }
 
     private static final int PORT_VIDEO = 10920;
     private static final int PORT_MEDIA = 10921;
@@ -41,6 +46,9 @@ final class EasyConnPxcConnection implements AutoCloseable {
     private static final String PKG_EASYRIDE = "net.easyconn.carman.easyride";
     private static final String PKG_QJ_OBSERVED = "com.cfmoto.cfmotoint0rnstionsl";
     private static final String PKG_CFMOTO_STD = "com.cfmoto.cfmotointernational";
+    private static final List<String> PROBE_PACKAGES = List.of(
+            PKG_EASYRIDE, PKG_QJ_OBSERVED, PKG_CFMOTO_STD
+    );
 
     private final Context context;
     private final P2pController.Route route;
@@ -157,11 +165,13 @@ final class EasyConnPxcConnection implements AutoCloseable {
         List<Integer> ports = new ArrayList<>();
         List<String> packages = new ArrayList<>();
 
-        if (nsd != null) {
-            if (nsd.address() != null) targetIp = nsd.address();
+        if (nsd != null && nsd.address() != null && nsd.address().equals(targetIp)) {
             if (nsd.port() > 0 && nsd.port() <= 65535) ports.add(nsd.port());
             if (nsd.packageName() != null && !nsd.packageName().isBlank()) packages.add(nsd.packageName());
             listener.log("mDNS 发现 _EasyConn._tcp. → " + targetIp.getHostAddress() + ":" + nsd.port() + " (" + nsd.packageName() + ")");
+        } else if (nsd != null) {
+            listener.log("忽略 mDNS 记录，地址与已确认仪表 "
+                    + targetIp.getHostAddress() + " 不一致");
         }
         if (!ports.contains(PORT_PROBE_DEFAULT)) ports.add(PORT_PROBE_DEFAULT);
         for (String fallbackPkg : new String[]{PKG_EASYRIDE, PKG_QJ_OBSERVED, PKG_CFMOTO_STD, context.getPackageName()}) {
@@ -205,24 +215,83 @@ final class EasyConnPxcConnection implements AutoCloseable {
     }
 
     private boolean sendProbeOnce(Inet4Address targetIp, int port, String pkg) throws IOException {
-        try (Socket s = outbound(targetIp, port)) {
+        ProbeResult result = probeOnce(route, targetIp, port, pkg, null);
+        if (!result.accepted()) {
+            listener.log("探测 " + port + " 未接受：" + result.detail());
+        }
+        return result.accepted();
+    }
+
+    static boolean probePxc(P2pController.Route route, int port) {
+        return probePxcLocal(route, port) != null;
+    }
+
+    /**
+     * Probes an EasyConn endpoint and returns the local address the kernel actually used.
+     * Hotspot mode starts with a wildcard route, so this is the evidence that both the probe
+     * and the later PXC session use the hotspot interface that reached the confirmed dashboard.
+     */
+    static Inet4Address probePxcLocal(P2pController.Route route, int port) {
+        return probePxcLocal(route, port, null);
+    }
+
+    static Inet4Address probePxcLocal(
+            P2pController.Route route,
+            int port,
+            ProbeCancellation cancellation
+    ) {
+        for (String pkg : PROBE_PACKAGES) {
+            if (cancellation != null && cancellation.isCancelled()) return null;
+            try {
+                ProbeResult result = probeOnce(route, route.remote(), port, pkg, cancellation);
+                if (result.accepted() && result.localAddress() != null) {
+                    return result.localAddress();
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static ProbeResult probeOnce(
+            P2pController.Route route,
+            Inet4Address targetIp,
+            int port,
+            String pkg,
+            ProbeCancellation cancellation
+    ) throws IOException {
+        try (Socket s = new Socket()) {
+            if (cancellation != null) {
+                cancellation.onSocket(s);
+                if (cancellation.isCancelled()) throw new IOException("探测已取消");
+            }
+            if (route.network() != null) route.network().bindSocket(s);
+            s.bind(new InetSocketAddress(route.local(), 0));
+            if (cancellation != null && cancellation.isCancelled()) throw new IOException("探测已取消");
+            s.connect(new InetSocketAddress(targetIp, port), 2500);
+            if (cancellation != null && cancellation.isCancelled()) throw new IOException("探测已取消");
+            InetAddress local = s.getLocalAddress();
+            Inet4Address local4 = local instanceof Inet4Address address && !address.isAnyLocalAddress()
+                    ? address : null;
+            s.setSoTimeout(3000);
             String payload = new JSONObject()
                     .put("phoneType", "Android")
                     .put("packageName", pkg)
                     .toString();
             s.getOutputStream().write(TailingProtocol.message(0x70000010, payload));
             s.getOutputStream().flush();
+            if (cancellation != null && cancellation.isCancelled()) throw new IOException("探测已取消");
             TailingProtocol.Message reply = TailingProtocol.read(s.getInputStream(), true);
             String text = new String(reply.payload(), StandardCharsets.UTF_8);
-            if (reply.command() == 0x70000011 && new JSONObject(text).optBoolean("status")) {
-                return true;
-            }
-            listener.log("探测 " + port + " 收到拒绝：" + text);
-            return false;
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e);
+            boolean accepted = reply.command() == 0x70000011
+                    && new JSONObject(text).optBoolean("status");
+            return new ProbeResult(accepted, text, local4);
+        } catch (IOException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IOException(error);
+        } finally {
+            if (cancellation != null) cancellation.onSocket(null);
         }
     }
 
@@ -273,19 +342,20 @@ final class EasyConnPxcConnection implements AutoCloseable {
         }
     }
 
-    private Socket outbound(Inet4Address targetIp, int port) throws IOException {
-        Socket s = track(new Socket());
-        if (route.network() != null) route.network().bindSocket(s);
-        s.bind(new InetSocketAddress(route.local(), 0));
-        s.connect(new InetSocketAddress(targetIp, port), 2500);
-        s.setSoTimeout(3000);
-        return s;
-    }
-
     private void accept(ServerSocket server, int port) {
         try {
             while (!closed) {
-                Socket s = track(server.accept());
+                Socket accepted = server.accept();
+                InetAddress peer = accepted.getInetAddress();
+                if (!route.remote().equals(peer)) {
+                    listener.log("拒绝非已确认仪表的回连 TCP " + port + " (" + peer.getHostAddress() + ")");
+                    try {
+                        accepted.close();
+                    } catch (IOException ignored) {
+                    }
+                    continue;
+                }
+                Socket s = track(accepted);
                 s.setTcpNoDelay(true);
                 s.setSoTimeout(0);
                 listener.log("仪表回连 TCP " + port + " (" + s.getInetAddress().getHostAddress() + ")");

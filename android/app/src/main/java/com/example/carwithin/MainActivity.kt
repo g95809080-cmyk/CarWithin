@@ -937,7 +937,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     Text(
-                        "扫码会自动提取名称、密码、MAC 与 ModelID。支持蓝牙配网的仪表可以直接点连接：CarWithin 会通过二维码里的 bm 地址完成蓝牙握手，自动获取 WLAN 直连信息并连接仪表。首次连接请保持仪表通电并靠近手机。",
+                        "扫码会自动提取名称、密码、MAC 与 ModelID。支持蓝牙配网的仪表可以直接点连接：CarWithin 会通过二维码里的 bm 地址完成蓝牙握手，按仪表要求创建手机热点或连接 WLAN 直连。首次连接请保持仪表通电并靠近手机。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

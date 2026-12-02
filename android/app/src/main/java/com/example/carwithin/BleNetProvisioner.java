@@ -37,6 +37,8 @@ public final class BleNetProvisioner {
     public interface Listener {
         void onLog(String message);
         void onReady(BleProtocolCodec.CarNetDevice device);
+        void onPhoneHotspotRequired();
+        void onCarNetInfo(BleProtocolCodec.CarNetInfo info);
         void onError(String message);
     }
 
@@ -77,6 +79,8 @@ public final class BleNetProvisioner {
     private boolean phoneInfoSent;
     private boolean buildRequestSent;
     private int buildRequestRetries;
+    private boolean phoneHotspotRequested;
+    private boolean phoneHotspotProvided;
     private boolean started;
     private boolean ready;
     private boolean finished;
@@ -353,7 +357,27 @@ public final class BleNetProvisioner {
             return;
         }
         if (command == BleProtocolCodec.COMMAND_CAR_NET_INFO) {
-            log("收到 0x53 车机网络信息：" + BleProtocolCodec.carNetInfoJson(frame.payload()));
+            if (!phoneHotspotProvided) {
+                log("收到 0x53 车机网络信息，但尚未下发手机热点参数");
+                return;
+            }
+            final BleProtocolCodec.CarNetInfo info;
+            try {
+                info = BleProtocolCodec.parseCarNetInfo(frame.payload());
+            } catch (Exception error) {
+                log("0x53 车机网络信息格式异常：" + safeMessage(error));
+                return;
+            }
+            log("收到 0x53 车机网络：" + carNetSummary(info));
+            BleProtocolCodec.CarEndpoint endpoint = info.endpoints().stream()
+                    .filter(item -> BleProtocolCodec.isIpv4(item.ip()))
+                    .findFirst()
+                    .orElse(null);
+            if (endpoint == null) {
+                log("0x53 尚未包含有效仪表热点 IP，继续等待");
+                return;
+            }
+            listener.onCarNetInfo(info);
         }
     }
 
@@ -392,7 +416,15 @@ public final class BleNetProvisioner {
             return;
         }
         if (status.status() == 2) {
-            fail("仪表要求连接手机热点；当前版本只支持仪表 WLAN 直连");
+            if (phoneHotspotRequested) {
+                log("手机热点模式已启动，等待仪表加入热点");
+                return;
+            }
+            phoneHotspotRequested = true;
+            main.removeCallbacks(totalTimeout);
+            main.postDelayed(totalTimeout, 90_000L);
+            log("仪表要求连接手机热点，准备创建本地热点");
+            listener.onPhoneHotspotRequired();
             return;
         }
         if (status.status() != 0 && status.status() != 1) {
@@ -422,6 +454,52 @@ public final class BleNetProvisioner {
                 + (device.ssid().isBlank() ? "" : " SSID=" + device.ssid()));
         listener.onReady(device);
         main.postDelayed(this::closeGatt, 1_200L);
+    }
+
+    public void providePhoneHotspot(String ssid, String password, String auth) {
+        if (finished) return;
+        if (!phoneHotspotRequested) {
+            log("忽略手机热点参数：仪表没有请求该模式");
+            return;
+        }
+        if (phoneHotspotProvided) return;
+        if (!notificationsEnabled || writeCharacteristic == null) {
+            fail("蓝牙通知尚未就绪，无法下发手机热点参数");
+            return;
+        }
+        String cleanSsid = ssid == null ? "" : ssid.trim();
+        String cleanPassword = password == null ? "" : password;
+        if (cleanSsid.isBlank() || cleanPassword.isBlank()) {
+            fail("手机热点名称或密码为空，无法连接仪表");
+            return;
+        }
+        phoneHotspotProvided = true;
+        log("发送 0x52 手机热点参数：SSID=" + cleanSsid);
+        if (!enqueueFrame(
+                BleProtocolCodec.COMMAND_PHONE_AP_INFO,
+                BleProtocolCodec.phoneApInfoPayload(cleanSsid, cleanPassword, auth, "", "")
+        )) {
+            fail("无法发送 0x52 手机热点参数");
+        }
+    }
+
+    public void completePhoneHotspot() {
+        if (finished || ready) return;
+        ready = true;
+        finished = true;
+        log("手机热点 PXC 探测通过，结束蓝牙配网");
+        main.removeCallbacksAndMessages(null);
+        main.postDelayed(this::closeGatt, 1_200L);
+    }
+
+    private static String carNetSummary(BleProtocolCodec.CarNetInfo info) {
+        StringBuilder out = new StringBuilder();
+        out.append("cnt=").append(info.count());
+        for (BleProtocolCodec.CarEndpoint endpoint : info.endpoints()) {
+            out.append(" ").append(endpoint.name().isBlank() ? "-" : endpoint.name())
+                    .append("@").append(endpoint.ip());
+        }
+        return out.toString();
     }
 
     private Endpoint selectEndpoint() {
