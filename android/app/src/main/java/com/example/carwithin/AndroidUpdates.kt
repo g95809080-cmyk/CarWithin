@@ -15,7 +15,9 @@ internal object AndroidUpdates {
     private const val MANIFEST = "update.json"
     private const val DAY = 24 * 60 * 60 * 1000L
     private const val RETRY = 15 * 60 * 1000L
-    private val safeTag = Regex("v[0-9]+(?:\\.[0-9]+){1,2}")
+    private val safeTag = Regex(
+        "v[0-9]+\\.[0-9]+\\.[0-9]+(?:-(?:beta|alpha|rc)\\.[0-9]+)?"
+    )
     private val safeApk = Regex("[a-zA-Z0-9._-]+\\.apk")
     private val digest = Regex("[a-fA-F0-9]{64}")
 
@@ -46,6 +48,8 @@ internal object AndroidUpdates {
             .apply()
     }
 
+    internal fun isSupportedTag(tag: String): Boolean = safeTag.matches(tag)
+
     suspend fun history(): List<Release> = withContext(Dispatchers.IO) {
         candidates().map { it.release }
     }
@@ -70,7 +74,7 @@ internal object AndroidUpdates {
 
     private fun candidate(entry: JSONObject): Candidate? {
         val tag = entry.getString("tag_name")
-        if (entry.optBoolean("draft") || entry.optBoolean("prerelease") || !safeTag.matches(tag)) return null
+        if (entry.optBoolean("draft") || entry.optBoolean("prerelease") || !isSupportedTag(tag)) return null
         val assets = entry.optJSONArray("assets") ?: return null
         val manifest = assets.asset(MANIFEST) ?: return null
         return Candidate(Release(tag, entry.optString("name", tag), entry.optString("body")),
