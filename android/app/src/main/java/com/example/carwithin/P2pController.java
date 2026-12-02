@@ -15,11 +15,15 @@ import java.util.*;
 @SuppressLint("MissingPermission")
 public final class P2pController {
     public record Route(Target target, String iface, Inet4Address local, Inet4Address remote, Network network) {}
+    public record GroupInfo(String name, String address) {}
     public interface Listener {
         void log(String message);
         void peers(List<WifiP2pDevice> peers);
         void route(Route route);
         void connectionStatus(String message, boolean connecting);
+    }
+    public interface GroupDescriptionListener {
+        void onGroup(GroupInfo info);
     }
     private final Context context;
     private final Listener listener;
@@ -89,13 +93,13 @@ public final class P2pController {
         });
     }
 
-    public void connect(Target wanted, boolean automatic) {
-        connect(wanted, automatic, false);
+    public boolean connect(Target wanted, boolean automatic) {
+        return connect(wanted, automatic, false);
     }
 
-    public void connect(Target wanted, boolean automatic, boolean relaxedOwner) {
-        if(!ready() || connecting)return;
-        if(route!=null && route.target().equals(wanted))return;
+    public boolean connect(Target wanted, boolean automatic, boolean relaxedOwner) {
+        if(!ready() || connecting)return false;
+        if(route!=null && route.target().equals(wanted))return true;
         int gen=++generation;
         target=wanted;
         relaxedOwnerMatch=relaxedOwner;
@@ -122,11 +126,12 @@ public final class P2pController {
             fail("P2P 连接超时，请检查仪表投屏模式后重试");
             if(ready())manager.cancelConnect(channel,null);
         },35000);
+        return true;
     }
 
     /** Adopts an already-formed Wi-Fi Direct group (e.g. formed in system settings or a previous round). */
-    public void adoptActiveGroup(String fallbackName) {
-        if(!ready() || connecting)return;
+    public boolean adoptActiveGroup(String fallbackName, String expectedAddress) {
+        if(!ready() || connecting)return false;
         int gen=++generation;
         relaxedOwnerMatch=true;
         invalidate();
@@ -140,6 +145,14 @@ public final class P2pController {
                 return;
             }
             WifiP2pDevice owner=group.getOwner();
+            if(!usableAddress(expectedAddress) || !usableAddress(owner.deviceAddress)) {
+                fail("当前 WLAN 直连组主没有可确认的地址，请手动扫描选择仪表");
+                return;
+            }
+            if(!expectedAddress.equalsIgnoreCase(owner.deviceAddress)) {
+                fail("当前 WLAN 直连组主已变化，请重新确认仪表");
+                return;
+            }
             String devName=(owner.deviceName!=null && !owner.deviceName.isBlank()) ? owner.deviceName
                     : (group.getNetworkName()!=null && !group.getNetworkName().isBlank() ? group.getNetworkName() : fallbackName);
             String mac=(owner.deviceAddress!=null && owner.deviceAddress.matches("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"))
@@ -147,20 +160,50 @@ public final class P2pController {
             target=new Target(devName,mac);
             verify(gen);
         });
+        return true;
+    }
+
+    public void describeActiveGroup(GroupDescriptionListener listener) {
+        if(!ready()) {
+            listener.onGroup(null);
+            return;
+        }
+        manager.requestGroupInfo(channel,group->{
+            if(group==null || group.isGroupOwner() || group.getOwner()==null) {
+                listener.onGroup(null);
+                return;
+            }
+            WifiP2pDevice owner=group.getOwner();
+            String name=(owner.deviceName!=null && !owner.deviceName.isBlank()) ? owner.deviceName
+                    : (group.getNetworkName()!=null && !group.getNetworkName().isBlank() ? group.getNetworkName() : "未知仪表");
+            String mac=(owner.deviceAddress!=null && !owner.deviceAddress.isBlank()) ? owner.deviceAddress : "";
+            listener.onGroup(usableAddress(mac) ? new GroupInfo(name,mac) : null);
+        });
+    }
+
+    private static boolean usableAddress(String address) {
+        return address != null && address.matches("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+                && !address.equalsIgnoreCase("02:00:00:00:00:00");
     }
 
     private void findTarget(int gen, long deadline, boolean startDiscovery) {
         if(!current(gen))return;
         manager.requestPeers(channel,list->{
             if(!current(gen))return;
+            List<WifiP2pDevice> hits=new ArrayList<>();
             for(WifiP2pDevice peer:list.getDeviceList()) {
                 boolean hit = relaxedOwnerMatch
                         ? target.matchesEasyConnPeer(peer.deviceName, peer.deviceAddress)
                         : target.matches(peer.deviceName, peer.deviceAddress);
-                if(hit) {
-                    startConnect(gen,peer.deviceAddress);
-                    return;
-                }
+                if(hit) hits.add(peer);
+            }
+            if(hits.size()==1) {
+                startConnect(gen,hits.get(0).deviceAddress);
+                return;
+            }
+            if(hits.size()>1) {
+                fail("发现多台匹配的仪表，请手动扫描并选择要连接的那一台");
+                return;
             }
             if(SystemClock.elapsedRealtime()>=deadline) {
                 fail("未找到所选仪表，请开启仪表投屏后重试");
@@ -223,7 +266,7 @@ public final class P2pController {
                     return;
                 }
                 if(info.isGroupOwner||!matchesGroup(group)) {
-                    fail("P2P 组主身份与所选仪表不符，连接未通过核对");
+                    fail("P2P 组主身份与所选仪表不符，连接未通过核对；请断开后手动扫描并选择仪表");
                     return;
                 }
                 try {
@@ -241,7 +284,8 @@ public final class P2pController {
                     Route next=new Route(target,iface!=null?iface:"p2p0",local,gateway,network);
                     connecting=false;
                     if(route!=null && route.equals(next))return;
-                    if(route!=null)invalidate();route=next;
+                    verification++;
+                    route=next;
                     listener.log("身份已核对："+target.name()+" ("+group.getNetworkName()+")，"+next.iface()+" "+local.getHostAddress()+" → "+gateway.getHostAddress());
                     listener.route(next);
                 } catch(Exception e){

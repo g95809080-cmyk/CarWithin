@@ -21,6 +21,7 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 - 身份包回显仪表的 `supportFunction` / `supportFunctionEx`，包名对应亿连骑行时 `versionCode=37`、`appVersionFingerPrint=5.2.0`。
 - 身份包回显仪表上报的 `supportFunction`；仪表带 `supportFunctionEx` 时一并回显。
 - 二维码完整解析官方 `name` / `sn` / `channel` 字段；`name` 作为 Wi-Fi Direct 的设备名参与匹配，`ssid` 仍用于热点模式。
+- 兼容 `action & 0x80` 的 BLE Net 配网码：这类码可能只有 `modelid/sn/action/bm`，没有 `ssid/name/pwd`。`bm` 单独保存为蓝牙地址，不作为 WLAN 直连 MAC；CarWithin 会扫描 P2P 设备供用户选择，不伪造 Wi-Fi 名称。
 - 时间同步补上官方字段 `dateTime`，格式为 `dd.MM.yyyy HH:mm:ss:SSS`。
 - 采集配置回包按官方 SDK 规则输出 8 或 9 字节：`supportExtendProtocol=0` 时不附加扩展字节。
 - `wantEncoder=0` 时按官方 SDK 回 `1`；仪表明确给了 1/2/4 时原样回显。
@@ -33,7 +34,7 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 
 1. 手机安装测试 APK，授予附近设备、定位、相机和通知权限；小米系统里把 CarWithin 的省电策略设为「无限制」。
 2. 仪表停在带 Wi-Fi 二维码的「手机互联 / 投屏导航」页面，确认页面上的 Wi-Fi 已开启。
-3. CarWithin → 当前输出 → 大阳 VRX150（亿连）→ 扫码配对仪表；如果二维码无法扫描，手动填写 SSID、密码和 MAC，并选择「WLAN 直连」或「车机热点」。
+3. CarWithin → 当前输出 → 大阳 VRX150（亿连）→ 扫码配对仪表。纯 BLE 配网码没有 Wi-Fi 名称时，会在「仪表投屏」页列出扫描到的 P2P 设备，选择仪表即可；列表为空时先在亿连骑行完成一次连接，再回 CarWithin 点「接管当前已连 WLAN 直连」。普通直连码仍会按 SSID/name 自动匹配，热点码则填写 SSID、密码和 MAC 并选择「车机热点」。
 4. 回到首页点「启动本机 CarLife」，按提示进入小米 CarWith 或百度 CarLife+，选择无线连接并点「开始连接」。
 5. 手机出现 CarLife 画面后回到 CarWithin。日志里应依次出现：
    - `mDNS 发现 _EasyConn._tcp.` 或 `仪表接受投屏探测`
@@ -84,9 +85,9 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 ## 构建产物
 
 - APK：`release/CarWithin-Android-VRX150-debug.apk`
-- 版本：`1.0.8 (5)`，applicationId `com.xmz28.carwithin`
-- 大小：14,051,391 字节
-- SHA-256：`D3F81667D3EDE8A514D37C64544C61B0BABF97ED32966C5BD65B9E12A3B849F3`
+- 版本：`1.0.9 (6)`，applicationId `com.xmz28.carwithin`
+- 大小：14,067,775 字节
+- SHA-256：`039BC319F12D27E4F791A9BFC2F85F7DE57719A185D9925E09E995A21B375568`
 - 版本号高于上游 `1.0.7 (3)`，避免启动时被原作者的更新提示遮住。
 
 ## 发布与支持

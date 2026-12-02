@@ -163,10 +163,14 @@ class MainActivity : ComponentActivity() {
         val svc = projection ?: return
         svc.applyQrText(raw)
             .onSuccess { parsed ->
-                val modeTip = if (parsed.recommendedMode() == EasyConnQrParser.LinkMode.WIFI_DIRECT) "WLAN 直连" else "车机热点"
+                val modeTip = when {
+                    parsed.needsPeerScan() -> "蓝牙配网码，将扫描 WLAN 直连"
+                    parsed.recommendedMode() == EasyConnQrParser.LinkMode.WIFI_DIRECT -> "WLAN 直连"
+                    else -> "车机热点"
+                }
                 android.widget.Toast.makeText(
                     this,
-                    "已填入 ${parsed.ssid()}（$modeTip）",
+                    "已识别 ${parsed.ssid().ifBlank { parsed.peerName() }.ifBlank { parsed.sn() }}（$modeTip）",
                     android.widget.Toast.LENGTH_SHORT,
                 ).show()
                 if (autoConnect) {
@@ -682,10 +686,17 @@ class MainActivity : ComponentActivity() {
             Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title) { showOutput() }
             if (state.model.isEasyConn) {
                 Rule()
-                val qrSummary = if (state.qrSsid.isBlank()) "点击扫码提取 Wi-Fi 与 ID"
-                else buildString {
-                    append(state.qrSsid)
-                    if (state.qrModelId.isNotBlank()) append(" · ID ").append(state.qrModelId)
+                val qrSummary = when {
+                    state.qrNeedsPeerScan -> buildString {
+                        append("SN ").append(state.qrSn.ifBlank { state.qrPeerName }.ifBlank { "-" })
+                        if (state.qrModelId.isNotBlank()) append(" · ID ").append(state.qrModelId)
+                        append(" · 扫描直连")
+                    }
+                    state.qrSsid.isBlank() -> "点击扫码提取 Wi-Fi 与 ID"
+                    else -> buildString {
+                        append(state.qrSsid)
+                        if (state.qrModelId.isNotBlank()) append(" · ID ").append(state.qrModelId)
+                    }
                 }
                 Setting(Icons.Outlined.Search, Blue, "扫码配对仪表", qrSummary) {
                     launchQrScan()
@@ -709,6 +720,7 @@ class MainActivity : ComponentActivity() {
         var showModels by remember { mutableStateOf(false) }
         var showPasteDialog by remember { mutableStateOf(false) }
         var pasteInput by remember { mutableStateOf("") }
+        var adoptInfo by remember { mutableStateOf<P2pController.GroupInfo?>(null) }
 
         var ssidInput by remember { mutableStateOf(state.qrSsid) }
         var pwdInput by remember { mutableStateOf(state.qrPassword) }
@@ -747,6 +759,26 @@ class MainActivity : ComponentActivity() {
                 },
                 dismissButton = {
                     TextButton(onClick = { showPasteDialog = false }) { Text("取消") }
+                },
+            )
+        }
+
+        if (adoptInfo != null) {
+            AlertDialog(
+                onDismissRequest = { adoptInfo = null },
+                title = { Text("接管当前 WLAN 直连？") },
+                text = {
+                    Text("当前组主：${adoptInfo?.name()} (${adoptInfo?.address()})\n请确认这是这台仪表，再接管。")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val expected = adoptInfo
+                        adoptInfo = null
+                        service.adoptActiveP2p(expected)
+                    }) { Text("确认接管") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { adoptInfo = null }) { Text("取消") }
                 },
             )
         }
@@ -796,13 +828,21 @@ class MainActivity : ComponentActivity() {
                         OutlinedTextField(
                             value = macInput,
                             onValueChange = { macInput = it },
-                            label = { Text("仪表 MAC") },
+                            label = { Text("WLAN 直连 MAC") },
                             singleLine = true,
                             modifier = Modifier.weight(1.3f),
                         )
                     }
+                    if (state.qrBleAddress.isNotBlank()) {
+                        Text(
+                            "蓝牙配网地址：${state.qrBleAddress}（只用于蓝牙握手，不作为 WLAN 直连 MAC）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val isDirect = linkModeInput == EasyConnQrParser.LinkMode.WIFI_DIRECT
+                        val bleOnly = state.qrNeedsPeerScan && ssidInput.isBlank()
                         if (isDirect) {
                             Button(
                                 onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_DIRECT },
@@ -811,6 +851,7 @@ class MainActivity : ComponentActivity() {
                             ) { Text("WLAN 直连") }
                             OutlinedButton(
                                 onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_AP },
+                                enabled = !bleOnly,
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp),
                             ) { Text("车机热点") }
@@ -822,6 +863,7 @@ class MainActivity : ComponentActivity() {
                             ) { Text("WLAN 直连") }
                             Button(
                                 onClick = { linkModeInput = EasyConnQrParser.LinkMode.WIFI_AP },
+                                enabled = !bleOnly,
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp),
                             ) { Text("车机热点") }
@@ -832,12 +874,13 @@ class MainActivity : ComponentActivity() {
                             service.saveQrConfig(ssidInput, pwdInput, macInput, modelIdInput, linkModeInput)
                             connectEasyConnWithPermission(service, linkModeInput)
                         },
-                        enabled = !state.connected && !state.connecting && ssidInput.isNotBlank(),
+                        enabled = !state.connected && !state.connecting &&
+                                (ssidInput.isNotBlank() || state.qrNeedsPeerScan),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                         shape = RoundedCornerShape(12.dp),
                     ) { Text(if (state.connected) "仪表已连接" else if (state.connecting) "正在连接…" else "保存并连接仪表") }
                     Text(
-                        "扫码会自动提取名称、密码、MAC 与 ModelID。大阳 VRX150、钱江赛600 等亿连仪表通常选「WLAN 直连」；春风/贝纳利等热点仪表选「车机热点」。",
+                        "扫码会自动提取名称、密码、MAC 与 ModelID。大阳 VRX150 的二维码可能只有型号/SN（蓝牙配网码），其中的 bm 是蓝牙地址，不会拿来当作 WLAN 直连 MAC；扫码后会扫描 P2P 设备供你选择。若列表为空，请先在亿连骑行完成一次连接，再回 CarWithin 点「接管当前已连 WLAN 直连」。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -866,8 +909,19 @@ class MainActivity : ComponentActivity() {
                 if (state.model.isEasyConn) {
                     Rule()
                     Setting(Icons.Outlined.Refresh, Indigo, "接管当前已连 WLAN 直连") {
-                        if (hasWifiPermission()) service.adoptActiveP2p()
-                        else scan()
+                        if (hasWifiPermission()) {
+                            service.inspectActiveP2p { info ->
+                                if (info == null) {
+                                    android.widget.Toast.makeText(
+                                        this@MainActivity,
+                                        "当前没有已连接的车机 WLAN 直连组，请先扫描仪表",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else {
+                                    adoptInfo = info
+                                }
+                            }
+                        } else scan()
                     }
                     Rule()
                     Setting(Icons.Outlined.Refresh, Orange, "接管当前已连系统 Wi-Fi") {

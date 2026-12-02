@@ -127,4 +127,19 @@ public class EasyConnProtocolTest {
         assertTrue(DeviceCatalog.easyConnCandidate("594200"));
         assertFalse(DeviceCatalog.easyConnCandidate("   "));
     }
+
+    @Test
+    public void relaxedOwnerRejectsUnrelatedGenericDirectGroup() {
+        Target t = new Target("DMUZ", "02:00:00:00:00:00");
+        assertFalse(t.matchesEasyConnOwner("", "DIRECT-uh", "aa:bb:cc:dd:ee:ff"));
+        assertTrue(t.matchesEasyConnOwner("", "DIRECT-uh-DMUZ", "aa:bb:cc:dd:ee:ff"));
+    }
+
+    @Test
+    public void knownAddressWinsOverMatchingName() {
+        Target t = new Target("DIRECT-same", "aa:bb:cc:dd:ee:01");
+        assertTrue(t.matchesEasyConnPeer(null, "ab:bb:cc:dd:ee:01"));
+        assertFalse(t.matchesEasyConnPeer("DIRECT-same", "aa:bb:cc:dd:ee:02"));
+        assertFalse(t.matchesEasyConnOwner("DIRECT-same", "DIRECT-same", "aa:bb:cc:dd:ee:02"));
+    }
 }

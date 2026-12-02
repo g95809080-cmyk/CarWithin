@@ -49,11 +49,92 @@ public class EasyConnQrParserTest {
     }
 
     @Test
+    public void keepsSsidAsPeerNameWhenDirectQrHasNoName() {
+        String qr = "http://www.carbit.com.cn/app?_sdk&ssid=DIRECT-la-123456&pwd=12345678" +
+                "&sn=HU-ABC123&modelid=9975&action=8";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+
+        assertEquals("DIRECT-la-123456", p.ssid());
+        assertEquals("DIRECT-la-123456", p.peerName());
+        assertEquals("HU-ABC123", p.sn());
+        assertFalse(p.needsPeerScan());
+        assertEquals(EasyConnQrParser.LinkMode.WIFI_DIRECT, p.recommendedMode());
+    }
+
+    @Test
     public void parsesAction8AsWifiDirect() {
         String qr = "http://www.carbit.com.cn/app?ssid=qj5inch-0758&pwd=12345678&action=8&modelid=1234";
         EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
         assertEquals("qj5inch-0758", p.ssid());
         assertEquals(EasyConnQrParser.LinkMode.WIFI_DIRECT, p.recommendedMode());
+        assertFalse(p.needsPeerScan());
+    }
+
+    @Test
+    public void parsesBleProvisioningQrWithoutWifiName() {
+        String qr = "http://www.carbit.com.cn/down6/642/643/_ylqx?modelid=21318&sn=DMUZ" +
+                "&action=128&bm=DD%3A0D%3A30%3A05%3A70%3A12";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+
+        assertEquals("", p.ssid());
+        assertEquals("", p.password());
+        assertEquals("DMUZ", p.peerName());
+        assertEquals("", p.mac());
+        assertEquals("dd:0d:30:05:70:12", p.bleAddress());
+        assertEquals("21318", p.modelId());
+        assertEquals("DMUZ", p.sn());
+        assertEquals(128, p.action());
+        assertTrue(p.needsPeerScan());
+        assertEquals(EasyConnQrParser.LinkMode.WIFI_DIRECT, p.recommendedMode());
+    }
+
+    @Test
+    public void parsesCombinedActionMask() {
+        String qr = "http://www.carbit.com.cn/app?modelid=21318&sn=DMUZ&action=8%7C128" +
+                "&bm=DD-0D-30-05-70-12";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+
+        assertEquals(136, p.action());
+        assertEquals("", p.ssid());
+        assertEquals("DMUZ", p.peerName());
+        assertEquals("", p.mac());
+        assertEquals("dd:0d:30:05:70:12", p.bleAddress());
+        assertTrue(p.needsPeerScan());
+        assertEquals(EasyConnQrParser.LinkMode.WIFI_DIRECT, p.recommendedMode());
+    }
+
+    @Test
+    public void parsesBleProvisioningQrWithNameButNoWifiSsid() {
+        String qr = "http://www.carbit.com.cn/app?modelid=21318&sn=DMUZ&name=DMUZ" +
+                "&action=128&bm=DD%3A0D%3A30%3A05%3A70%3A12";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+
+        assertEquals("", p.ssid());
+        assertEquals("DMUZ", p.peerName());
+        assertEquals("", p.mac());
+        assertEquals("dd:0d:30:05:70:12", p.bleAddress());
+        assertTrue(p.needsPeerScan());
+    }
+
+    @Test
+    public void parsesHtmlEscapedBleProvisioningQr() {
+        String qr = "http://www.carbit.com.cn/app?modelid=21318&amp;sn=DMUZ&amp;action=128" +
+                "&amp;bm=DD%3A0D%3A30%3A05%3A70%3A12";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+
+        assertEquals("21318", p.modelId());
+        assertEquals("DMUZ", p.sn());
+        assertTrue(p.needsPeerScan());
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void rejectsModelOnlyQrWithoutBleAction() {
+        EasyConnQrParser.parse("http://www.carbit.com.cn/app?modelid=21318&sn=DMUZ");
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void rejectsBleActionWithoutSerialOrBluetoothMac() {
+        EasyConnQrParser.parse("http://www.carbit.com.cn/app?modelid=21318&action=128");
     }
 
     @Test
@@ -63,6 +144,22 @@ public class EasyConnQrParserTest {
         assertEquals("DIRECT-go-CFMOTO-9999", p.ssid());
         assertEquals("11223344", p.password());
         assertEquals(EasyConnQrParser.LinkMode.WIFI_DIRECT, p.recommendedMode());
+    }
+
+    @Test
+    public void keepsEscapedSemicolonInStandardWifiPassword() {
+        String qr = "WIFI:T:WPA;S:DIRECT-go-CFMOTO-9999;P:a&amp\\;b;;";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+        assertEquals("DIRECT-go-CFMOTO-9999", p.ssid());
+        assertEquals("a&amp;b", p.password());
+    }
+
+    @Test
+    public void doesNotSwallowFieldSeparatorAfterLiteralAmp() {
+        String qr = "WIFI:T:WPA;S:DIRECT-&amp;P:secret;;";
+        EasyConnQrParser.ParsedQr p = EasyConnQrParser.parse(qr);
+        assertEquals("DIRECT-&amp", p.ssid());
+        assertEquals("secret", p.password());
     }
 
     @Test

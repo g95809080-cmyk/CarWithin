@@ -2,7 +2,9 @@ package com.example.carwithin;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -21,6 +23,7 @@ public final class EasyConnQrParser {
             String ssid,
             String password,
             String mac,
+            String bleAddress,
             String name,
             String peerName,
             String modelId,
@@ -29,6 +32,7 @@ public final class EasyConnQrParser {
             String auth,
             int action,
             LinkMode recommendedMode,
+            boolean needsPeerScan,
             String raw
     ) {}
 
@@ -44,6 +48,7 @@ public final class EasyConnQrParser {
         if (raw.regionMatches(true, 0, "WIFI:", 0, 5)) {
             return parseWifiScheme(raw);
         }
+        raw = raw.replace("&amp;", "&");
 
         // 2. Query-string URL (Carbit / EasyConn / _ylqx / _sdk / generic OEM URL)
         int qIdx = raw.indexOf('?');
@@ -58,28 +63,51 @@ public final class EasyConnQrParser {
         }
 
         Map<String, String> params = parseQueryParams(queryPart);
-        String ssid = firstNonEmpty(params.get("ssid"), params.get("name"), params.get("device"));
+        int fragmentIdx = raw.indexOf('#');
+        if (fragmentIdx >= 0 && fragmentIdx + 1 < raw.length()) {
+            String fragment = raw.substring(fragmentIdx + 1);
+            if (fragment.contains("=")) {
+                for (Map.Entry<String, String> entry : parseQueryParams(fragment).entrySet()) {
+                    params.putIfAbsent(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        int action = parseActionSafe(params.get("action"));
+        boolean bleProvisioning = (action & 0x80) != 0;
+        String ssid = firstNonEmpty(params.get("ssid"), params.get("device"));
+        if (ssid.isEmpty() && !bleProvisioning) ssid = firstNonEmpty(params.get("name"));
+        boolean needsPeerScan = false;
+        String mac = normalizeMac(firstNonEmpty(params.get("mac")));
+        String bleAddress = bleProvisioning ? normalizeMac(firstNonEmpty(params.get("bm"))) : "";
         if (ssid.isEmpty()) {
-            throw new IllegalArgumentException("未在二维码中找到有效的 Wi-Fi 名称（ssid / name）");
+            String serial = firstNonEmpty(params.get("sn"));
+            if (!bleProvisioning || (serial.isEmpty() && bleAddress.isEmpty())) {
+                String keys = params.isEmpty() ? "无" : String.join(",", params.keySet());
+                throw new IllegalArgumentException(bleProvisioning
+                        ? "蓝牙配网码缺少 sn/bm；二维码字段=" + keys
+                        : "未找到 ssid/name，且不是蓝牙配网码；二维码字段=" + keys);
+            }
+            needsPeerScan = true;
+            ssid = "";
         }
         String password = firstNonEmpty(params.get("pwd"), params.get("password"), params.get("pass"));
         String name = firstNonEmpty(params.get("name"), ssid);
-        String peerName = firstNonEmpty(params.get("name"), ssid);
-        String mac = normalizeMac(firstNonEmpty(params.get("mac"), params.get("bm")));
+        String peerName = needsPeerScan
+                ? firstNonEmpty(params.get("name"), params.get("sn"), params.get("modelid"), params.get("productid"))
+                : firstNonEmpty(params.get("name"), ssid);
         String modelId = firstNonEmpty(params.get("modelid"), params.get("productid"));
         String sn = firstNonEmpty(params.get("sn"));
         String channel = firstNonEmpty(params.get("channel"), params.get("connect_channel"));
         String auth = firstNonEmpty(params.get("auth"), password.isEmpty() ? "OPEN" : "WPA2");
-        int action = parseIntSafe(params.get("action"), 0);
 
-        LinkMode mode = inferLinkMode(raw, ssid, action);
-        return new ParsedQr(ssid, password, mac, name, peerName, modelId, sn, channel, auth, action, mode, raw);
+        LinkMode mode = inferLinkMode(raw, ssid, action, needsPeerScan);
+        return new ParsedQr(ssid, password, mac, bleAddress, name, peerName, modelId, sn, channel, auth, action, mode, needsPeerScan, raw);
     }
 
     private static ParsedQr parseWifiScheme(String raw) {
         String body = raw.substring(5);
         String ssid = "", pwd = "", auth = "WPA2";
-        for (String part : body.split(";")) {
+        for (String part : splitWifiFields(body)) {
             int colon = part.indexOf(':');
             if (colon <= 0) continue;
             String k = part.substring(0, colon).trim().toUpperCase(Locale.ROOT);
@@ -90,7 +118,25 @@ public final class EasyConnQrParser {
         }
         if (ssid.isEmpty()) throw new IllegalArgumentException("WIFI 二维码缺少名称 (S:)");
         LinkMode mode = ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-") ? LinkMode.WIFI_DIRECT : LinkMode.WIFI_AP;
-        return new ParsedQr(ssid, pwd, "", ssid, ssid, "", "", "", auth, 0, mode, raw);
+        return new ParsedQr(ssid, pwd, "", "", ssid, ssid, "", "", "", auth, 0, mode, false, raw);
+    }
+
+    private static List<String> splitWifiFields(String body) {
+        List<String> parts = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (c == '\\' && i + 1 < body.length()) {
+                current.append(c).append(body.charAt(++i));
+            } else if (c == ';') {
+                parts.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(c);
+            }
+        }
+        parts.add(current.toString());
+        return parts;
     }
 
     private static ParsedQr tryParseMotoFun(String raw) {
@@ -105,10 +151,11 @@ public final class EasyConnQrParser {
         String pwd = decode(tail.substring(sharp + 1)).trim();
         if (ssid.isEmpty()) return null;
         LinkMode mode = ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-") ? LinkMode.WIFI_DIRECT : LinkMode.WIFI_AP;
-        return new ParsedQr(ssid, pwd, "", ssid, ssid, "", "", "", pwd.isEmpty() ? "OPEN" : "WPA2", 0, mode, raw);
+        return new ParsedQr(ssid, pwd, "", "", ssid, ssid, "", "", "", pwd.isEmpty() ? "OPEN" : "WPA2", 0, mode, false, raw);
     }
 
-    private static LinkMode inferLinkMode(String raw, String ssid, int action) {
+    private static LinkMode inferLinkMode(String raw, String ssid, int action, boolean needsPeerScan) {
+        if (needsPeerScan) return LinkMode.WIFI_DIRECT;
         if (ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-")) return LinkMode.WIFI_DIRECT;
         boolean hasP2p = (action & 8) != 0;
         boolean hasAp = (action & 3) != 0;
@@ -172,12 +219,16 @@ public final class EasyConnQrParser {
         return "";
     }
 
-    private static int parseIntSafe(String v, int def) {
-        if (v == null || v.isEmpty()) return def;
+    private static int parseActionSafe(String v) {
+        if (v == null || v.isEmpty()) return 0;
+        int result = 0;
         try {
-            return Integer.parseInt(v.trim());
+            for (String part : v.split("\\|")) {
+                if (!part.trim().isEmpty()) result |= Integer.parseInt(part.trim());
+            }
+            return result;
         } catch (NumberFormatException e) {
-            return def;
+            return 0;
         }
     }
 }
