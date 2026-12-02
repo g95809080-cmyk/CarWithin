@@ -26,6 +26,15 @@ import java.net.Inet4Address
 import java.net.Socket
 import java.util.concurrent.Executors
 
+internal enum class CarLifeFallbackStage {
+    NONE,
+    WAIT_INITIAL,
+    NEED_SETTINGS,
+    WAIT_RETURN,
+    WAIT_RETRY,
+    GAVE_UP,
+}
+
 internal data class ProjectionState(
     val source: String = "CarLife 未连接",
     val connection: String = "仪表未连接",
@@ -34,6 +43,8 @@ internal data class ProjectionState(
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val carLifeRunning: Boolean = false,
+    val carLifeConnected: Boolean = false,
+    val carLifeFallbackStage: CarLifeFallbackStage = CarLifeFallbackStage.NONE,
     val width: Int = InstrumentOutput.WIDTH,
     val height: Int = InstrumentOutput.HEIGHT,
     val outputRunning: Boolean = false,
@@ -61,13 +72,18 @@ class ProjectionService : Service() {
     private data class BlePermissionRequest(
         val id: Int,
         val qrKey: String,
-        val owner: CarLifeSession?,
+        val owner: CarLifeRequest?,
     )
 
     private data class HotspotCandidate(
         val route: P2pController.Route,
         val carIp: String,
         val mask: String,
+    )
+
+    private data class CarLifeRequest(
+        val withInstrument: Boolean,
+        val canReconnect: Boolean,
     )
 
     internal inner class LocalBinder : Binder() {
@@ -94,14 +110,17 @@ class ProjectionService : Service() {
     private var hotspotProbeCandidates: LinkedHashMap<String, HotspotCandidate> = LinkedHashMap()
     private var bleProvisioningQrKey: String = ""
     private var bleProvisioningGeneration: Int = 0
-    private var bleProvisioningSession: CarLifeSession? = null
+    private var bleProvisioningRequest: CarLifeRequest? = null
     private var bleHandedOffToP2p: Boolean = false
     private var bleFallbackQrKey: String = ""
-    private var bleFallbackSession: CarLifeSession? = null
+    private var bleFallbackRequest: CarLifeRequest? = null
     private var bleFallbackArmed: Boolean = false
     private var nextBlePermissionRequestId: Int =
         (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
     private var pendingBlePermissionRequest: BlePermissionRequest? = null
+    private var carLifeFallbackStage = CarLifeFallbackStage.NONE
+    private var carLifeFallbackToken = 0
+    private var carLifeRequest: CarLifeRequest? = null
     private var route: P2pController.Route? = null
     private var routeQrKey: String = ""
     private var routeTransport: String = ""
@@ -193,20 +212,20 @@ class ProjectionService : Service() {
         pendingTransport = ""
     }
 
-    private fun armBleFallback(qrKey: String, owner: CarLifeSession? = null) {
+    private fun armBleFallback(qrKey: String, owner: CarLifeRequest? = null) {
         val current = state.value
         if (qrKey.isBlank() || !current.qrNeedsPeerScan || current.qrBleAddress.isBlank()) {
             clearBleFallback()
             return
         }
         bleFallbackQrKey = qrKey
-        bleFallbackSession = owner
+        bleFallbackRequest = owner
         bleFallbackArmed = true
     }
 
     private fun clearBleFallback() {
         bleFallbackQrKey = ""
-        bleFallbackSession = null
+        bleFallbackRequest = null
         bleFallbackArmed = false
     }
 
@@ -214,14 +233,14 @@ class ProjectionService : Service() {
         if (bleHandedOffToP2p) {
             bleHandedOffToP2p = false
             bleProvisioningQrKey = ""
-            bleProvisioningSession = null
+            bleProvisioningRequest = null
         }
         val current = state.value
         if (!bleFallbackArmed || bleFallbackQrKey != current.qrIdentityKey) return
-        val owner = bleFallbackSession
+        val owner = bleFallbackRequest
         clearBleFallback()
         if (!current.qrNeedsPeerScan || current.qrBleAddress.isBlank()) return
-        if (owner != null && source !== owner) {
+        if (owner != null && carLifeRequest !== owner) {
             record("CarLife 已停止，已取消蓝牙配网回退")
             return
         }
@@ -240,7 +259,7 @@ class ProjectionService : Service() {
         closePhoneHotspot()
         bleHandedOffToP2p = false
         bleProvisioningQrKey = ""
-        bleProvisioningSession = null
+        bleProvisioningRequest = null
     }
 
     private fun closePhoneHotspot() {
@@ -386,7 +405,7 @@ class ProjectionService : Service() {
                 provisioner.completePhoneHotspot()
                 bleProvisioner = null
                 bleProvisioningQrKey = ""
-                bleProvisioningSession = null
+                bleProvisioningRequest = null
                 onRouteChanged(confirmed, "hotspot")
             }
         }
@@ -428,7 +447,7 @@ class ProjectionService : Service() {
         return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestBlePermissionForProvisioning(owner: CarLifeSession? = null) {
+    private fun requestBlePermissionForProvisioning(owner: CarLifeRequest? = null) {
         if (hasBlePermission()) return
         val qrKey = state.value.qrIdentityKey
         if (qrKey.isBlank()) return
@@ -448,7 +467,7 @@ class ProjectionService : Service() {
         }
     }
 
-    private fun cancelBlePermissionRequest(owner: CarLifeSession? = null) {
+    private fun cancelBlePermissionRequest(owner: CarLifeRequest? = null) {
         val request = pendingBlePermissionRequest ?: return
         if (owner != null && request.owner !== owner) return
         pendingBlePermissionRequest = null
@@ -480,7 +499,7 @@ class ProjectionService : Service() {
             record("二维码已更换，已忽略旧的蓝牙权限结果")
             return
         }
-        if (request.owner != null && source !== request.owner) {
+        if (request.owner != null && carLifeRequest !== request.owner) {
             record("CarLife 已停止，已忽略旧的蓝牙权限结果")
             return
         }
@@ -589,7 +608,7 @@ class ProjectionService : Service() {
         routeQrKey = sessionKey
         routeTransport = transport
         bleProvisioningQrKey = ""
-        bleProvisioningSession = null
+        bleProvisioningRequest = null
         bleHandedOffToP2p = false
         clearBleFallback()
         cancelBlePermissionRequest()
@@ -941,11 +960,11 @@ class ProjectionService : Service() {
         return runCatching { Target(savedName, savedMac) }.getOrNull()
     }
 
-    private fun startBleProvisioning(ownerSession: CarLifeSession? = null) {
+    private fun startBleProvisioning(owner: CarLifeRequest? = null) {
         val current = state.value
         if (current.connecting) return
         if (!hasBlePermission()) {
-            requestBlePermissionForProvisioning(ownerSession)
+            requestBlePermissionForProvisioning(owner)
             return
         }
         cancelBlePermissionRequest()
@@ -962,7 +981,7 @@ class ProjectionService : Service() {
         val generation = ++bleProvisioningGeneration
         bleHandedOffToP2p = false
         bleProvisioningQrKey = qrKey
-        bleProvisioningSession = ownerSession
+        bleProvisioningRequest = owner
         p2p.disconnect()
         wifiAp.disconnect()
         mutableState.update {
@@ -998,7 +1017,7 @@ class ProjectionService : Service() {
                     if (target == null) {
                         bleProvisioner = null
                         bleProvisioningQrKey = ""
-                        bleProvisioningSession = null
+                        bleProvisioningRequest = null
                         record("蓝牙配网成功，但仪表返回的 WLAN 直连信息无效")
                         mutableState.update {
                             it.copy(
@@ -1016,7 +1035,7 @@ class ProjectionService : Service() {
                     if (!p2p.connect(target, false, true)) {
                         bleProvisioner = null
                         bleProvisioningQrKey = ""
-                        bleProvisioningSession = null
+                        bleProvisioningRequest = null
                         clearBleFallback()
                         record("蓝牙配网成功，但 P2P 连接未能启动，请检查 Wi-Fi 与定位权限")
                         mutableState.update {
@@ -1173,7 +1192,7 @@ class ProjectionService : Service() {
                     closePhoneHotspot()
                     bleProvisioner = null
                     bleProvisioningQrKey = ""
-                    bleProvisioningSession = null
+                    bleProvisioningRequest = null
                     clearBleFallback()
                     record("蓝牙配网失败：$message")
                     mutableState.update {
@@ -1213,20 +1232,146 @@ class ProjectionService : Service() {
         settings.edit().putInt("fps", fps).apply()
     }
 
+    private fun installedCarLifeHosts(): List<String> = listOf(
+        "com.miui.carlink",
+        "com.baidu.carlife.xiaomi",
+        "com.baidu.carlife",
+        "com.oplus.ocar",
+    ).filter(::isPackageInstalled)
+
+    private fun isPackageInstalled(packageName: String): Boolean =
+        runCatching { packageManager.getPackageInfo(packageName, 0) }.isSuccess ||
+            packageManager.getLaunchIntentForPackage(packageName) != null
+
+    private fun isHarmonyCompatibilityEnvironment(): Boolean {
+        val identity = listOf(Build.BRAND, Build.MANUFACTURER, Build.MODEL, Build.DEVICE)
+            .joinToString(" ")
+            .lowercase()
+        return identity.contains("huawei") ||
+            identity.contains("harmony") ||
+            identity.contains("hongmeng")
+    }
+
+    private fun carLifeHostHint(): String {
+        val hosts = installedCarLifeHosts()
+        if (hosts.isEmpty()) {
+            return if (isHarmonyCompatibilityEnvironment()) {
+                "未检测到 CarWith / 百度 CarLife+。鸿蒙 + 卓易通无法运行依赖 MIUI 的小米 CarWith，" +
+                    "请在卓易通内安装独立版百度 CarLife+ 后重试"
+            } else {
+                "未检测到 CarWith / 百度 CarLife+，请先安装车联组件后重试"
+            }
+        }
+        if (isHarmonyCompatibilityEnvironment() &&
+            hosts.none { it == "com.baidu.carlife" || it == "com.baidu.carlife.xiaomi" }
+        ) {
+            return "当前是鸿蒙/卓易通环境，小米 CarWith 依赖 MIUI 框架，通常无法启动；请改用独立版百度 CarLife+"
+        }
+        return ""
+    }
+
+    private fun scheduleCarLifeFallback(session: CarLifeSession, stage: CarLifeFallbackStage) {
+        val token = ++carLifeFallbackToken
+        main.postDelayed({
+            if (token != carLifeFallbackToken || source !== session || carLifeFallbackStage != stage) {
+                return@postDelayed
+            }
+            if (state.value.carLifeConnected) return@postDelayed
+            when (stage) {
+                CarLifeFallbackStage.WAIT_INITIAL -> {
+                    carLifeFallbackStage = CarLifeFallbackStage.NEED_SETTINGS
+                    mutableState.update { it.copy(carLifeFallbackStage = CarLifeFallbackStage.NEED_SETTINGS) }
+                    record("CarLife 还没有连上，准备打开 CarWith 设置")
+                }
+                CarLifeFallbackStage.WAIT_RETRY -> {
+                    carLifeFallbackStage = CarLifeFallbackStage.GAVE_UP
+                    mutableState.update { it.copy(carLifeFallbackStage = CarLifeFallbackStage.GAVE_UP) }
+                    record("CarLife 仍未连上。请确认 CarWith 的「连接与提示」已打开，然后停止并重新启动 CarLife")
+                }
+                else -> Unit
+            }
+        }, CAR_LIFE_CONNECT_WAIT_MS)
+    }
+
+    internal fun claimCarLifeSettingsRequest(): Boolean {
+        if (carLifeFallbackStage != CarLifeFallbackStage.NEED_SETTINGS) return false
+        carLifeFallbackToken++
+        carLifeFallbackStage = CarLifeFallbackStage.WAIT_RETURN
+        mutableState.update { it.copy(carLifeFallbackStage = CarLifeFallbackStage.WAIT_RETURN) }
+        return true
+    }
+
+    internal fun beginCarLifeRetry(): Boolean {
+        if (carLifeFallbackStage != CarLifeFallbackStage.WAIT_RETURN) return false
+        val request = carLifeRequest ?: return false
+        source?.let { previous ->
+            source = null
+            previous.close()
+        }
+        record("已从 CarWith 设置返回，重新给 CarLife 手机端 60 秒启动时间")
+        startCarLifeAttempt(request, CarLifeFallbackStage.WAIT_RETRY, prepareOutput = false)
+        return true
+    }
+
+    internal fun giveUpCarLifeFallback() {
+        carLifeFallbackToken++
+        carLifeFallbackStage = CarLifeFallbackStage.GAVE_UP
+        mutableState.update { it.copy(carLifeFallbackStage = CarLifeFallbackStage.GAVE_UP) }
+    }
+
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
-        if (source != null) return
+        if (source != null || carLifeRequest != null) return
         if (state.value.testPattern) stopOutput()
         keepRunning()
+        val hostHint = carLifeHostHint()
+        if (hostHint.isNotBlank()) {
+            record(hostHint)
+        } else {
+            record("已检测到本机车联组件：" + installedCarLifeHosts().joinToString())
+        }
+        val request = CarLifeRequest(withInstrument, canReconnect)
+        carLifeRequest = request
+        autoOutput = request.withInstrument
+        startCarLifeAttempt(request, CarLifeFallbackStage.WAIT_INITIAL, prepareOutput = true)
+    }
+
+    private fun startCarLifeAttempt(
+        request: CarLifeRequest,
+        stage: CarLifeFallbackStage,
+        prepareOutput: Boolean,
+    ) {
         val current = state.value
         val reqW = if (current.model.isEasyConn) current.canvasPreset.width else current.model.requestWidth
         val reqH = if (current.model.isEasyConn) current.canvasPreset.height else current.model.requestHeight
         val session = CarLifeSession(reqW, reqH, current.fps)
         source = session
-        autoOutput = withInstrument
         session.attach(previewSurface)
-        mutableState.update { it.copy(carLifeRunning = true, source = "等待小米 CarWith / Car+ 的本机 CarLife 连接") }
-        receiver.execute { session.link.connect(60_000) }
-        if (autoOutput) prepareInstrument(canReconnect)
+        val hostHint = carLifeHostHint()
+        mutableState.update {
+            it.copy(
+                carLifeRunning = true,
+                carLifeConnected = false,
+                carLifeFallbackStage = stage,
+                source = if (hostHint.isBlank()) {
+                    "等待小米 CarWith / Car+ 的本机 CarLife 连接"
+                } else {
+                    "等待 CarLife：$hostHint"
+                },
+            )
+        }
+        carLifeFallbackStage = stage
+        when (stage) {
+            CarLifeFallbackStage.WAIT_INITIAL,
+            CarLifeFallbackStage.WAIT_RETRY,
+            -> scheduleCarLifeFallback(session, stage)
+
+            else -> Unit
+        }
+        receiver.execute {
+            if (source === session) session.link.connect(60_000) else session.close()
+        }
+        bindCarLifeToInstrumentOutput(session)
+        if (prepareOutput && request.withInstrument) prepareInstrument(request.canReconnect)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
                 receiver.execute { session.link.requestKeyframe() }
@@ -1234,9 +1379,47 @@ class ProjectionService : Service() {
         }, 65_000)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
-                finishSource(session, "等待 CarLife 首帧超时，请检查小米 CarWith 无线 CarLife 是否已点开始连接")
+                val hint = carLifeHostHint()
+                val message = if (hint.isBlank()) {
+                    "等待 CarLife 首帧超时，请检查小米 CarWith 设置里的「连接与提示」是否已打开"
+                } else {
+                    "等待 CarLife 首帧超时。$hint"
+                }
+                if (waitingForCarLifeSettings()) {
+                    suspendCarLifeAttempt(session, "CarLife 等待超时，设置返回后会重新拨号")
+                } else {
+                    finishSource(session, message)
+                }
             }
         }, 90_000)
+    }
+
+    private fun bindCarLifeToInstrumentOutput(session: CarLifeSession) {
+        if (state.value.testPattern) return
+        if (output != null) {
+            session.enableInstrument(true)
+        } else if (autoOutput && route != null && routeMatchesCurrentQr()) {
+            startOutput(false)
+        }
+    }
+
+    private fun waitingForCarLifeSettings(): Boolean =
+        carLifeFallbackStage == CarLifeFallbackStage.NEED_SETTINGS ||
+            carLifeFallbackStage == CarLifeFallbackStage.WAIT_RETURN
+
+    private fun suspendCarLifeAttempt(session: CarLifeSession, message: String) {
+        if (source !== session) return
+        source = null
+        session.close()
+        mutableState.update {
+            it.copy(
+                carLifeConnected = false,
+                carLifeRunning = true,
+                carLifeFallbackStage = carLifeFallbackStage,
+                source = message,
+            )
+        }
+        record(message)
     }
 
     private fun prepareInstrument(canReconnect: Boolean) {
@@ -1269,17 +1452,17 @@ class ProjectionService : Service() {
                     mutableState.update { it.copy(output = "正在重连上次确认的仪表 " + savedTarget.name()) }
                     record("CarLife 自动输出 · 重连上次确认的仪表 " + savedTarget.name())
                     if (p2p.connect(savedTarget, true, true)) {
-                        armBleFallback(current.qrIdentityKey, source)
+                        armBleFallback(current.qrIdentityKey, carLifeRequest)
                         beginConnection(true, "p2p")
                     } else if (current.qrBleAddress.isNotBlank()) {
-                        startBleProvisioning(source)
+                        startBleProvisioning(carLifeRequest)
                     }
                     return
                 }
                 if (current.qrBleAddress.isNotBlank()) {
                     mutableState.update { it.copy(output = "蓝牙配网码：正在通过蓝牙连接仪表") }
                     record("CarLife 自动输出 · 二维码不含 Wi-Fi 名称，通过蓝牙配网")
-                    if (!current.connecting) startBleProvisioning(source)
+                    if (!current.connecting) startBleProvisioning(carLifeRequest)
                 } else {
                     mutableState.update { it.copy(output = "蓝牙配网码：正在扫描 WLAN 直连，请选择仪表") }
                     record("CarLife 自动输出 · 二维码缺少蓝牙地址，扫描 WLAN 直连设备")
@@ -1322,30 +1505,61 @@ class ProjectionService : Service() {
         record("CarLife 自动输出 · " + message)
         if (savedTarget != null && canReconnect && !state.value.connecting) {
             if (p2p.connect(savedTarget, true, model.isEasyConn)) {
-                if (model.isEasyConn) armBleFallback(current.qrIdentityKey, source)
+                if (model.isEasyConn) armBleFallback(current.qrIdentityKey, carLifeRequest)
                 beginConnection(true, "p2p")
             } else if (model.isEasyConn && current.qrNeedsPeerScan && current.qrBleAddress.isNotBlank()) {
-                startBleProvisioning(source)
+                startBleProvisioning(carLifeRequest)
             }
         }
     }
 
     internal fun stopCarLife() {
-        source?.let { finishSource(it, "CarLife 已停止") }
+        val session = source
+        if (session != null) {
+            finishSource(session, "CarLife 已停止")
+            return
+        }
+        if (carLifeRequest == null && carLifeFallbackStage == CarLifeFallbackStage.NONE) return
+        clearCarLifeOwnedProvisioning(carLifeRequest)
+        carLifeRequest = null
+        autoOutput = false
+        carLifeFallbackToken++
+        carLifeFallbackStage = CarLifeFallbackStage.NONE
+        if (routeTransport == "hotspot") {
+            closePhoneHotspot()
+            onRouteChanged(null, "hotspot")
+        }
+        stopOutput()
+        mutableState.update {
+            it.copy(
+                carLifeRunning = false,
+                carLifeConnected = false,
+                carLifeFallbackStage = CarLifeFallbackStage.NONE,
+                source = "CarLife 已停止",
+            )
+        }
+        record("CarLife 已停止")
+        releaseForegroundIfIdle()
+    }
+
+    private fun clearCarLifeOwnedProvisioning(request: CarLifeRequest?) {
+        if (bleFallbackRequest != null && bleFallbackRequest === request) {
+            clearBleFallback()
+        }
+        if (bleProvisioningRequest != null && bleProvisioningRequest === request) {
+            closeBleProvisioning()
+            p2p.disconnect()
+        }
+        cancelBlePermissionRequest(request)
     }
 
     private fun finishSource(session: CarLifeSession, message: String) {
         if (source !== session) return
-        if (bleFallbackSession === session) {
-            clearBleFallback()
-        }
-        if (bleProvisioningSession === session) {
-            closeBleProvisioning()
-            p2p.disconnect()
-        }
-        cancelBlePermissionRequest(session)
+        val request = carLifeRequest
+        clearCarLifeOwnedProvisioning(request)
         source = null
         autoOutput = false
+        carLifeRequest = null
         if (!state.value.testPattern) {
             stopOutput()
             mutableState.update { it.copy(output = "投屏已停止") }
@@ -1355,7 +1569,16 @@ class ProjectionService : Service() {
             closePhoneHotspot()
             onRouteChanged(null, "hotspot")
         }
-        mutableState.update { it.copy(carLifeRunning = false, source = message) }
+        carLifeFallbackToken++
+        carLifeFallbackStage = CarLifeFallbackStage.NONE
+        mutableState.update {
+            it.copy(
+                carLifeRunning = false,
+                carLifeConnected = false,
+                carLifeFallbackStage = CarLifeFallbackStage.NONE,
+                source = message,
+            )
+        }
         record(message)
         releaseForegroundIfIdle()
     }
@@ -1469,7 +1692,7 @@ class ProjectionService : Service() {
     }
 
     private fun releaseForegroundIfIdle() {
-        if (source == null && output == null && foreground) {
+        if (source == null && output == null && carLifeRequest == null && foreground) {
             foreground = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -1519,6 +1742,15 @@ class ProjectionService : Service() {
             record(message)
         }
 
+        override fun onConnected() = dispatch {
+            carLifeFallbackToken++
+            carLifeFallbackStage = CarLifeFallbackStage.NONE
+            mutableState.update {
+                it.copy(carLifeConnected = true, carLifeFallbackStage = CarLifeFallbackStage.NONE)
+            }
+            record("CarLife 手机端七个通道已连通")
+        }
+
         @Synchronized
         override fun onVideoInit(width: Int, height: Int, fps: Int) {
             if (width !in 16..3840 || height !in 16..2160) {
@@ -1553,7 +1785,13 @@ class ProjectionService : Service() {
             }
         }
 
-        override fun onClosed(reason: String) = dispatch { finishSource(this, reason) }
+        override fun onClosed(reason: String) = dispatch {
+            if (reason == "等待手机端监听超时" && waitingForCarLifeSettings()) {
+                suspendCarLifeAttempt(this, "CarLife 本次拨号超时，设置返回后会重新拨号")
+            } else {
+                finishSource(this, reason)
+            }
+        }
 
         override fun onAudioInit(tts: Boolean, sampleRate: Int, channelConfig: Int, sampleFormat: Int) {
             if (!closed) audioPlayer.init(tts, sampleRate, channelConfig, sampleFormat)
@@ -1655,6 +1893,7 @@ class ProjectionService : Service() {
     companion object {
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
+        private const val CAR_LIFE_CONNECT_WAIT_MS = 8_000L
 
         internal fun scaleTitle(scale: StreamProfile.Scale) = when (scale) {
             StreamProfile.Scale.STRETCH -> "拉伸铺满（无黑边）"

@@ -125,6 +125,9 @@ public final class CarLifeLink {
         /** 状态变化（用于 UI 显示）。 */
         void onState(String state);
 
+        /** 七个端口全部连通，CarLife 手机端已开始服务。 */
+        default void onConnected() {}
+
         /** 手机端返回的实际画布尺寸与帧率。 */
         void onVideoInit(int width, int height, int fps);
 
@@ -275,6 +278,7 @@ public final class CarLifeLink {
                 state("七个通道全部连通");
                 d("七个通道全部连通（第 " + attempt + " 次尝试）");
                 startThreads();
+                callback.onConnected();
                 return;
             } catch (SocketTimeoutException e) {
                 closeSockets();

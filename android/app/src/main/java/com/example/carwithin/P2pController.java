@@ -36,6 +36,7 @@ public final class P2pController {
     private Route route;
     private int generation, verification;
     private boolean closed, connecting, awaitingGroup, userDisconnect;
+    private boolean wifiDirectWarningShown;
     private final BroadcastReceiver receiver=new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a=i.getAction();
@@ -74,15 +75,35 @@ public final class P2pController {
     }
     public void scan() {
         if(connecting || !ready())return;
+        if(!wifiDirectDeclared() && !wifiDirectWarningShown) {
+            wifiDirectWarningShown=true;
+            listener.log("此系统未声明 Wi-Fi Direct 支持（鸿蒙/卓易通常见），WLAN 直连可能不可用");
+        }
         if(route==null)listener.connectionStatus("正在扫描 P2P 设备…",false);
         manager.discoverPeers(channel,new WifiP2pManager.ActionListener() {
             @Override public void onSuccess(){refreshPeers();}
             @Override public void onFailure(int reason){
-                String message="P2P 扫描失败（"+reason+"），请检查 Wi-Fi 和定位开关";
+                String message=scanFailureMessage(reason);
                 listener.log(message);
                 if(!connecting && route==null)listener.connectionStatus(message,false);
             }
         });
+    }
+
+    private boolean wifiDirectDeclared() {
+        return context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT);
+    }
+
+    private String scanFailureMessage(int reason) {
+        if(!wifiDirectDeclared()) {
+            return "P2P 扫描失败：当前系统未提供 Wi-Fi Direct（鸿蒙/卓易通常见）。"
+                    + "请换一台安卓手机，或改用支持手机热点的仪表";
+        }
+        String detail;
+        if(reason==WifiP2pManager.P2P_UNSUPPORTED) detail="系统不支持 Wi-Fi Direct";
+        else if(reason==WifiP2pManager.BUSY) detail="P2P 正忙，请稍后重试";
+        else detail="错误码 "+reason;
+        return "P2P 扫描失败（"+detail+"），请检查 Wi-Fi 和定位开关";
     }
 
     private void refreshPeers() {

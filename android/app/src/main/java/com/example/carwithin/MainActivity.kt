@@ -127,6 +127,7 @@ class MainActivity : ComponentActivity() {
     }
     private var pendingPermissionAction: (() -> Unit)? = null
     private var pendingPermissionNeedsBle = false
+    private var carLifeSettingsLaunching = false
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val action = pendingPermissionAction
         val needBle = pendingPermissionNeedsBle
@@ -225,9 +226,15 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        val service = projection
+        if (service != null) {
+            handleCarLifeRetryOnResume(service)
+            handleCarLifeSettingsRequest(service)
+        }
     }
 
     override fun onPause() {
+        carLifeSettingsLaunching = false
         resumed = false
         super.onPause()
     }
@@ -257,6 +264,12 @@ class MainActivity : ComponentActivity() {
         var supportQr by remember { mutableStateOf<SupportQr?>(null) }
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
+        LaunchedEffect(state.carLifeFallbackStage, resumed, service) {
+            if (resumed && service != null) {
+                handleCarLifeRetryOnResume(service)
+                handleCarLifeSettingsRequest(service)
+            }
+        }
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
         var handledBlePermissionRequestId by rememberSaveable { mutableStateOf(0) }
         LaunchedEffect(state.blePermissionRequestId) {
@@ -553,7 +566,10 @@ class MainActivity : ComponentActivity() {
                             Page.DIAGNOSTICS -> {
                                 Group("CarLife") {
                                     Setting(Icons.AutoMirrored.Outlined.ArrowForward, Blue, "仅连接 CarLife", enabled = !state.carLifeRunning && service != null) {
-                                        service?.startCarLife()
+                                        service?.let {
+                                            it.startCarLife()
+                                            openCarLink(this@MainActivity, it)
+                                        }
                                     }
                                     Rule()
                                     Setting(Icons.Outlined.Share, Indigo, "复制全部连接日志", enabled = state.logs.isNotEmpty()) {
@@ -705,7 +721,7 @@ class MainActivity : ComponentActivity() {
                 }
                 Text(state.source, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (!state.carLifeRunning) {
-                    Text("小米手机：先连蓝牙耳机/手表，点击下方启动后进入 CarWith 或百度 CarLife+ → 无线连接 → 开始连接。",
+                    Text("小米手机：点击下方启动会自动拉起 CarWith 的 CarLife 通道；若未连上，请在 CarWith 设置里打开「连接与提示」后返回重试。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Button(
@@ -1108,33 +1124,104 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openCarLink(activity: Activity, service: ProjectionService) {
-        // 1. Xiaomi CarWith open settings / connection entry
+        carLifeSettingsLaunching = false
+        // Xiaomi CarWith 的 ADB CarLife 通道会启动本机 CarLife 的七个监听端口。
+        if (launchExplicit(activity, "com.miui.carlink", "com.miui.carlink.castfwk.usb.CarlifeAdbActivity")) {
+            service.record("已启动小米 CarWith 的 CarLife 通道，正在等待手机端监听…")
+            return
+        }
+        // 通道入口不可用时至少打开 CarWith 设置，用户可以在那里打开「连接与提示」。
+        if (launchExplicit(activity, "com.miui.carlink", "com.carwith.launcher.settings.phone.UCarScreenSettingsActivity")) {
+            service.record("已打开 CarWith 设置：请打开「连接与提示」，再点「CarLife连接」→「无线连接」→「开始连接」")
+            return
+        }
+        if (launchExplicit(activity, "com.baidu.carlife.xiaomi", "com.baidu.carlife.CarlifeActivity")) {
+            service.record("已打开百度 CarLife+，请点击无线连接并开始连接")
+            return
+        }
+        val carPlus = "com.oplus.ocar"
+        if (launchExplicit(activity, carPlus, "$carPlus.CarlifeActivity")) {
+            service.record("已打开 Car+，请进入 CarLife 连接界面")
+            return
+        }
+        if (launchExplicit(activity, "com.baidu.carlife", "com.baidu.carlife.CarlifeActivity")) {
+            service.record("已打开百度 CarLife+，请点击无线连接并开始连接")
+            return
+        }
+        for (pkg in listOf("com.baidu.carlife.xiaomi", "com.baidu.carlife", "com.oplus.ocar")) {
+            val launcher = packageManager.getLaunchIntentForPackage(pkg)
+            if (launcher != null && runCatching { activity.startActivity(launcher) }.isSuccess) {
+                service.record(
+                    if (pkg == "com.oplus.ocar") "已打开 Car+，请进入 CarLife 连接界面"
+                    else "已打开百度 CarLife+，请点击无线连接并开始连接",
+                )
+                return
+            }
+        }
         val miAction = Intent("miui.intent.action.UCAR_CONNECT_SETTINGS")
         if (runCatching { activity.startActivity(miAction) }.isSuccess) {
-            service.record("已打开小米 CarWith，请进入百度 CarLife 无线连接并点击开始连接")
+            service.record("已打开 CarWith 设置，请打开「连接与提示」后重试")
             return
         }
         val miLauncher = packageManager.getLaunchIntentForPackage("com.miui.carlink")
         if (miLauncher != null && runCatching { activity.startActivity(miLauncher) }.isSuccess) {
-            service.record("已打开小米 CarWith，请进入百度 CarLife 无线连接并点击开始连接")
+            service.record("已打开 CarWith，请打开「连接与提示」后重试")
             return
         }
-        for (pkg in listOf("com.baidu.carlife.xiaomi", "com.baidu.carlife")) {
-            val launcher = packageManager.getLaunchIntentForPackage(pkg)
-            if (launcher != null && runCatching { activity.startActivity(launcher) }.isSuccess) {
-                service.record("已打开百度 CarLife，请点击无线连接并开始连接")
-                return
-            }
+        val installed = listOf(
+            "com.miui.carlink",
+            "com.baidu.carlife.xiaomi",
+            "com.baidu.carlife",
+            "com.oplus.ocar",
+        ).filter { pkg ->
+            runCatching { packageManager.getPackageInfo(pkg, 0) }.isSuccess ||
+                packageManager.getLaunchIntentForPackage(pkg) != null
         }
-        // 2. Fallback: OPPO Car+
-        val carPlus = "com.oplus.ocar"
-        val direct = Intent().setComponent(ComponentName(carPlus, "$carPlus.CarlifeActivity"))
-        if (runCatching { activity.startActivity(direct) }.isSuccess) return
-        val menu = packageManager.getLaunchIntentForPackage(carPlus)
-        if (menu != null && runCatching { activity.startActivity(menu) }.isSuccess) {
-            service.record("已打开 Car+，请进入 CarLife 连接界面")
+        if (installed.isEmpty()) {
+            service.record(
+                "未找到可启动的车联页：未安装 CarWith / 百度 CarLife+。" +
+                    "鸿蒙/卓易通请安装独立版百度 CarLife+；小米 CarWith 依赖 MIUI 框架，通常无法运行",
+            )
         } else {
-            service.record("未自动跳转车联页，请手动打开小米 CarWith → 百度 CarLife 无线连接")
+            service.record(
+                "已安装车联组件 ${installed.joinToString()}，但无法打开 CarLife 通道；" +
+                    "请在系统控制中心打开 CarWith，进入「连接与提示」和「CarLife连接」后重试",
+            )
+        }
+    }
+
+    private fun launchExplicit(activity: Activity, packageName: String, className: String): Boolean =
+        runCatching {
+            activity.startActivity(Intent().setComponent(ComponentName(packageName, className)))
+        }.isSuccess
+
+    private fun handleCarLifeSettingsRequest(service: ProjectionService) {
+        if (!resumed) return
+        if (service.state.value.carLifeFallbackStage != CarLifeFallbackStage.NEED_SETTINGS) return
+        if (!service.claimCarLifeSettingsRequest()) return
+        val opened = launchExplicit(
+            this,
+            "com.miui.carlink",
+            "com.carwith.launcher.settings.phone.UCarScreenSettingsActivity",
+        )
+        if (opened) {
+            carLifeSettingsLaunching = true
+            service.record("CarLife 还没有连上。请在 CarWith 设置里打开「连接与提示」，返回后会自动重试")
+        } else {
+            service.giveUpCarLifeFallback()
+            service.record("CarLife 还没有连上。请手动打开 CarWith，打开「连接与提示」后重试")
+        }
+    }
+
+    private fun handleCarLifeRetryOnResume(service: ProjectionService) {
+        if (!resumed || carLifeSettingsLaunching) return
+        if (service.state.value.carLifeFallbackStage != CarLifeFallbackStage.WAIT_RETURN) return
+        if (!service.beginCarLifeRetry()) return
+        if (launchExplicit(this, "com.miui.carlink", "com.miui.carlink.castfwk.usb.CarlifeAdbActivity")) {
+            service.record("已重新启动 CarLife 通道，等待手机端监听…")
+        } else {
+            service.giveUpCarLifeFallback()
+            service.record("无法重新启动 CarLife 通道，请手动打开 CarWith 后重试")
         }
     }
 }

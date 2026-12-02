@@ -10,11 +10,13 @@ This Android adaptation is maintained by 野性生长实验室. Android APKs and
 
 Choose a version with an Android APK from this fork's [GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases), then open the APK and follow the Android installation prompts. The minimum installation target is Android 8.0 (API 26). Same-phone CarLife also requires a compatible system car connectivity component. The first version was tested with OPPO Car+. Compatibility with other phones, OS versions, and Car+ versions requires device testing.
 
+The current VRX150 beta is `1.0.7-beta.2`. `versionCode` is only used for Android install/update ordering and is not the public version number.
+
 ## Quick start
 
 1. Enable Wi-Fi on the phone and put the dashboard into its projection or connected navigation mode.
 2. From CarWithin's home screen, open Current output, select the dashboard profile, scan, and connect to your dashboard. Grant Android's nearby-device or location permission when prompted.
-3. Return home and tap Start local CarLife. After opening Car+, return to CarWithin to view the interface or enter fullscreen. The app sends video to the connected dashboard and tries to reconnect to the last verified dashboard on a later launch.
+3. Return home and tap Start local CarLife. On Xiaomi phones, first enable Connection and prompts in CarWith settings; if it is off, CarWithin opens the settings page after an 8-second wait and automatically retries when you return. After opening Car+, return to CarWithin to view the interface or enter fullscreen. The app sends video to the connected dashboard and tries to reconnect to the last verified dashboard on a later launch.
 4. If the dashboard stays blank, try the moving test pattern in Current output. Stop CarLife from the home screen when finished.
 
 Settings offers 20, 25, and 30 FPS for local CarLife and the Ninebot 5-inch profile. Actual rates depend on the phone and dashboard. Other profiles use their own presets.
@@ -27,6 +29,7 @@ Settings offers 20, 25, and 30 FPS for local CarLife and the Ninebot 5-inch prof
 | Ninebot KZ110 5-inch | CarLife display verified through the OPPO phone |
 | Ninebot 7-inch and 4.3-inch | Experimental profiles, hardware verification pending |
 | Tailing 4.3-inch and ZEEHO 6.2-inch | Protocol presets included, CarWithin hardware verification pending |
+| Dayang VRX150 5-inch | BLE, phone hotspot, and dashboard PXC stream negotiation verified; physical display confirmation pending |
 
 ## Feedback
 

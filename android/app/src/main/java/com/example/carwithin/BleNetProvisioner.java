@@ -11,12 +11,12 @@ import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
-import android.bluetooth.BluetoothStatusCodes;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 
 import java.nio.charset.StandardCharsets;
@@ -59,6 +59,11 @@ public final class BleNetProvisioner {
     private static final long SERVICE_TIMEOUT_MS = 15_000L;
     private static final long HANDSHAKE_FALLBACK_MS = 4_500L;
     private static final long WRITE_TIMEOUT_MS = 5_000L;
+    private static final long MTU_TIMEOUT_MS = 1_500L;
+    private static final long DESCRIPTOR_WRITE_FALLBACK_MS = 2_500L;
+    private static final long NOTIFICATION_TIMEOUT_MS = 15_000L;
+    private static final long RESPONSE_TIMEOUT_MS = 12_000L;
+    private static final long SETUP_WRITE_FALLBACK_MS = 3_000L;
 
     private final Context context;
     private final String mac;
@@ -75,6 +80,13 @@ public final class BleNetProvisioner {
     private int writeGeneration;
     private int writeBusyRetries;
     private boolean writeInFlight;
+    private boolean gattCallbacksUnreliable;
+    private boolean descriptorWriteStarted;
+    private int descriptorWriteAttempts;
+    private boolean notificationDataSeen;
+    private boolean notificationsAssumed;
+    private byte[] lastNotificationValue;
+    private long lastNotificationAt;
     private boolean notificationsEnabled;
     private boolean phoneInfoSent;
     private boolean buildRequestSent;
@@ -87,6 +99,25 @@ public final class BleNetProvisioner {
 
     private final Runnable totalTimeout = () -> fail("蓝牙配网超时，请确认仪表通电并靠近手机后重试");
     private final Runnable serviceTimeout = () -> fail("蓝牙服务发现超时，请确认仪表蓝牙已开启");
+    private final Runnable mtuTimeout = () -> {
+        if (finished || notificationsEnabled) return;
+        log("未收到 MTU 回调，继续订阅通知");
+        beginNotificationSetup();
+    };
+    private final Runnable notificationTimeout = () ->
+            fail("等待仪表蓝牙通知订阅超时，请重启仪表蓝牙后重试");
+    private final Runnable descriptorWriteFallback = () -> {
+        if (finished || notificationsEnabled) return;
+        log("未收到 CCCD 写入回调，按已订阅继续（兼容部分系统蓝牙实现）");
+        gattCallbacksUnreliable = true;
+        descriptorWriteStarted = false;
+        notificationsAssumed = true;
+        onNotificationsReady();
+    };
+    private final Runnable responseTimeout = () -> {
+        if (finished || notificationDataSeen) return;
+        fail("仪表蓝牙已连接，但没有收到通知数据；请重启仪表蓝牙或换一台手机重试");
+    };
     private final Runnable handshakeFallback = () -> {
         if (finished || buildRequestSent) return;
         log("未收到 0x30 握手响应，继续发送建网请求");
@@ -172,10 +203,14 @@ public final class BleNetProvisioner {
         public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
             main.post(() -> {
                 if (finished) return;
+                main.removeCallbacks(mtuTimeout);
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     BleNetProvisioner.this.mtu = Math.max(23, mtu);
                     log("蓝牙 MTU 已协商为 " + BleNetProvisioner.this.mtu);
+                } else {
+                    log("蓝牙 MTU 协商失败（status=" + status + "），继续使用 " + BleNetProvisioner.this.mtu);
                 }
+                main.postDelayed(BleNetProvisioner.this::beginNotificationSetup, 120L);
             });
         }
 
@@ -205,11 +240,10 @@ public final class BleNetProvisioner {
                 BluetoothGatt gatt,
                 BluetoothGattCharacteristic characteristic
         ) {
-            if (Build.VERSION.SDK_INT < 33) {
-                final byte[] value = characteristic.getValue();
-                final byte[] snapshot = value == null ? null : value.clone();
-                main.post(() -> handleNotification(snapshot));
-            }
+            // 部分兼容层在 API 33+ 仍只回调旧方法，不能只按 SDK_INT 过滤。
+            final byte[] value = characteristic.getValue();
+            final byte[] snapshot = value == null ? null : value.clone();
+            main.post(() -> handleNotification(snapshot));
         }
     };
 
@@ -251,14 +285,37 @@ public final class BleNetProvisioner {
         writeCharacteristic = endpoint.writer;
         notifyIndicates = endpoint.indicates;
         log("已选择 " + endpoint.label + " 通知=" + endpoint.notification.getUuid()
-                + " 写入=" + endpoint.writer.getUuid());
+                + "(" + properties(endpoint.notification) + ")"
+                + " 写入=" + endpoint.writer.getUuid()
+                + "(" + properties(endpoint.writer) + ")");
 
-        if (gatt.requestMtu(200)) {
-            log("正在协商蓝牙 MTU");
-        } else {
-            log("蓝牙 MTU 请求未发送，将使用默认 23");
+        // Android 的 GATT 操作需要串行执行。部分系统（鸿蒙/卓易通、个别 MIUI 版本）
+        // 在 MTU 协商尚未回调时继续写 CCCD，会把后续操作卡住且不返回 onDescriptorWrite。
+        main.postDelayed(() -> {
+            if (finished) return;
+            if (gatt == null) {
+                fail("仪表蓝牙连接已断开");
+                return;
+            }
+            if (gatt.requestMtu(200)) {
+                log("正在协商蓝牙 MTU");
+                main.postDelayed(mtuTimeout, MTU_TIMEOUT_MS);
+            } else {
+                log("蓝牙 MTU 请求未发送，将使用默认 23");
+                beginNotificationSetup();
+            }
+        }, 120L);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void beginNotificationSetup() {
+        if (finished || notificationsEnabled || descriptorWriteStarted) return;
+        if (gatt == null || notifyCharacteristic == null) {
+            fail("仪表蓝牙连接已断开");
+            return;
         }
-
+        descriptorWriteStarted = true;
+        descriptorWriteAttempts++;
         if (!gatt.setCharacteristicNotification(notifyCharacteristic, true)) {
             fail("无法开启仪表蓝牙通知");
             return;
@@ -271,30 +328,62 @@ public final class BleNetProvisioner {
         byte[] value = notifyIndicates
                 ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
                 : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
-        int result;
-        if (Build.VERSION.SDK_INT >= 33) {
-            result = gatt.writeDescriptor(descriptor, value);
-        } else {
+        main.removeCallbacks(notificationTimeout);
+        main.postDelayed(notificationTimeout, NOTIFICATION_TIMEOUT_MS);
+        main.removeCallbacks(descriptorWriteFallback);
+        main.postDelayed(descriptorWriteFallback, DESCRIPTOR_WRITE_FALLBACK_MS);
+
+        boolean accepted;
+        try {
             descriptor.setValue(value);
-            result = gatt.writeDescriptor(descriptor) ? BluetoothGatt.GATT_SUCCESS : -1;
+            accepted = gatt.writeDescriptor(descriptor);
+        } catch (RuntimeException error) {
+            main.removeCallbacks(descriptorWriteFallback);
+            main.removeCallbacks(notificationTimeout);
+            descriptorWriteStarted = false;
+            log("CCCD 写入异常：" + safeMessage(error));
+            accepted = false;
         }
-        if (result != BluetoothGatt.GATT_SUCCESS) {
-            fail("无法订阅仪表蓝牙通知（status=" + result + "）");
+        if (accepted) return;
+
+        main.removeCallbacks(notificationTimeout);
+        main.removeCallbacks(descriptorWriteFallback);
+        descriptorWriteStarted = false;
+        if (descriptorWriteAttempts < 2) {
+            log("CCCD 写入被系统拒绝，稍后重试");
+            main.postDelayed(this::beginNotificationSetup, 300L);
+        } else {
+            fail("无法订阅仪表蓝牙通知（系统拒绝了 CCCD 写入）");
         }
-        main.postDelayed(serviceTimeout, SERVICE_TIMEOUT_MS);
     }
 
     private void handleDescriptorWrite(BluetoothGattDescriptor descriptor, int status) {
-        if (finished) return;
+        if (finished || notificationsEnabled) return;
         if (descriptor.getUuid() == null || !CCCD.equals(descriptor.getUuid())) return;
+        main.removeCallbacks(notificationTimeout);
+        main.removeCallbacks(descriptorWriteFallback);
+        descriptorWriteStarted = false;
         if (status != BluetoothGatt.GATT_SUCCESS) {
-            fail("订阅仪表蓝牙通知失败（status=" + status + "）");
+            log("订阅仪表蓝牙通知失败（status=" + status + "）");
+            if (descriptorWriteAttempts < 2) {
+                main.postDelayed(this::beginNotificationSetup, 300L);
+            } else {
+                fail("订阅仪表蓝牙通知失败（status=" + status + "）");
+            }
             return;
         }
-        main.removeCallbacks(serviceTimeout);
+        onNotificationsReady();
+    }
+
+    private void onNotificationsReady() {
+        if (finished || notificationsEnabled) return;
         notificationsEnabled = true;
-        log("仪表蓝牙通知已开启，准备发送手机信息");
-        main.postDelayed(this::sendPhoneInfo, 1_000L);
+        main.removeCallbacks(notificationTimeout);
+        main.removeCallbacks(descriptorWriteFallback);
+        log(notificationsAssumed
+                ? "仪表蓝牙通知按兼容模式继续（未收到订阅回调）"
+                : "仪表蓝牙通知已开启，准备发送手机信息");
+        main.postDelayed(this::sendPhoneInfo, 300L);
     }
 
     private void sendPhoneInfo() {
@@ -310,11 +399,23 @@ public final class BleNetProvisioner {
             fail("无法发送 0x30 手机信息");
             return;
         }
+        main.removeCallbacks(responseTimeout);
+        main.postDelayed(responseTimeout, RESPONSE_TIMEOUT_MS);
         main.postDelayed(handshakeFallback, HANDSHAKE_FALLBACK_MS);
     }
 
     private void handleNotification(byte[] value) {
         if (finished || value == null || value.length == 0) return;
+        long now = SystemClock.elapsedRealtime();
+        if (lastNotificationValue != null
+                && Arrays.equals(lastNotificationValue, value)
+                && now - lastNotificationAt < 100L) {
+            return;
+        }
+        lastNotificationValue = value.clone();
+        lastNotificationAt = now;
+        notificationDataSeen = true;
+        main.removeCallbacks(responseTimeout);
         List<BleProtocolCodec.Frame> frames;
         try {
             frames = parser.feed(value);
@@ -574,6 +675,21 @@ public final class BleNetProvisioner {
                 | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0;
     }
 
+    private static String properties(BluetoothGattCharacteristic characteristic) {
+        int properties = characteristic.getProperties();
+        StringBuilder out = new StringBuilder();
+        if ((properties & BluetoothGattCharacteristic.PROPERTY_READ) != 0) out.append("read,");
+        if ((properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) out.append("write,");
+        if ((properties & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+            out.append("write_no_response,");
+        }
+        if ((properties & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) out.append("notify,");
+        if ((properties & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) out.append("indicate,");
+        if (out.length() == 0) out.append("none");
+        else out.setLength(out.length() - 1);
+        return out.toString();
+    }
+
     private boolean enqueueFrame(int command, byte[] payload) {
         if (finished || writeCharacteristic == null) return false;
         byte[] packet;
@@ -591,6 +707,7 @@ public final class BleNetProvisioner {
         return true;
     }
 
+    @SuppressWarnings("deprecation")
     private void pumpWrites() {
         if (finished || writeInFlight || writeCharacteristic == null || gatt == null) return;
         byte[] chunk = writeQueue.peek();
@@ -599,30 +716,29 @@ public final class BleNetProvisioner {
         writeInFlight = true;
         int generation = ++writeGeneration;
         int properties = writeCharacteristic.getProperties();
-        int writeType = (properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+        boolean supportsWrite = (properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0;
+        boolean supportsNoResponse =
+                (properties & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0;
+        int writeType = supportsWrite && !(gattCallbacksUnreliable && supportsNoResponse)
                 ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
         boolean accepted;
-        int status;
-        if (Build.VERSION.SDK_INT >= 33) {
-            status = gatt.writeCharacteristic(writeCharacteristic, chunk, writeType);
-            accepted = status == BluetoothGatt.GATT_SUCCESS;
-        } else {
+        try {
             writeCharacteristic.setWriteType(writeType);
             writeCharacteristic.setValue(chunk);
             accepted = gatt.writeCharacteristic(writeCharacteristic);
-            status = accepted ? BluetoothGatt.GATT_SUCCESS : -1;
+        } catch (RuntimeException error) {
+            log("蓝牙写入异常：" + safeMessage(error));
+            accepted = false;
         }
         if (!accepted) {
             writeInFlight = false;
-            if ((status == BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY
-                    || writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-                    && writeBusyRetries < 8) {
+            if (writeBusyRetries < 8) {
                 writeBusyRetries++;
                 main.postDelayed(this::pumpWrites, 80L);
                 return;
             }
-            fail("仪表蓝牙写入失败（status=" + status + "）");
+            fail("仪表蓝牙写入失败（系统拒绝写入）");
             return;
         }
         writeQueue.removeFirst();
@@ -635,9 +751,15 @@ public final class BleNetProvisioner {
         main.postDelayed(() -> {
             if (!finished && writeInFlight && writeGeneration == generation) {
                 writeInFlight = false;
-                fail("仪表蓝牙写入超时");
+                if (gattCallbacksUnreliable) {
+                    log("未收到蓝牙写入回调，按已发送继续");
+                } else {
+                    log("未收到蓝牙写入回调，改用兼容模式继续");
+                    gattCallbacksUnreliable = true;
+                }
+                main.postDelayed(this::pumpWrites, 120L);
             }
-        }, WRITE_TIMEOUT_MS);
+        }, gattCallbacksUnreliable ? SETUP_WRITE_FALLBACK_MS : WRITE_TIMEOUT_MS);
     }
 
     private void handleCharacteristicWrite(int status) {
