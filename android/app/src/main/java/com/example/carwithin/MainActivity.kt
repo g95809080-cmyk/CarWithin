@@ -106,30 +106,51 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private companion object {
+        const val BLE_PERMISSION_REQUEST_KEY = "ble_permission_request_id"
+        const val BLE_PERMISSION_RESULT_KEY = "ble_permission_result_id"
+        const val BLE_PERMISSION_GRANTED_KEY = "ble_permission_granted"
+    }
+
     private var projection by mutableStateOf<ProjectionService?>(null)
     private var bound = false
     private var resumed by mutableStateOf(false)
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             projection = (binder as ProjectionService.LocalBinder).service
+            deliverPendingBlePermissionResult()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
             projection = null
         }
     }
-    private var pendingEasyConnAfterPerm = false
+    private var pendingPermissionAction: (() -> Unit)? = null
+    private var pendingPermissionNeedsBle = false
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (hasWifiPermission()) {
-            if (pendingEasyConnAfterPerm) {
-                pendingEasyConnAfterPerm = false
-                projection?.connectSavedEasyConn()
-            } else {
-                projection?.scan()
-            }
+        val action = pendingPermissionAction
+        val needBle = pendingPermissionNeedsBle
+        pendingPermissionAction = null
+        pendingPermissionNeedsBle = false
+        if (hasWifiPermission() && (!needBle || hasBlePermission())) {
+            action?.invoke()
         } else {
-            pendingEasyConnAfterPerm = false
-            projection?.record("请授予附近 Wi-Fi 设备或精确位置权限，然后重新连接")
+            val message = if (!hasWifiPermission()) {
+                "请授予附近 Wi-Fi 设备或精确位置权限，然后重新连接"
+            } else {
+                "请授予附近设备（蓝牙）权限，然后重新连接"
+            }
+            projection?.record(message)
+        }
+    }
+    private var pendingBlePermissionRequestId = 0
+    private var pendingBlePermissionResult: Pair<Int, Boolean>? = null
+    private val bleProvisioningPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val requestId = pendingBlePermissionRequestId
+        pendingBlePermissionRequestId = 0
+        if (requestId > 0) {
+            pendingBlePermissionResult = requestId to (hasWifiPermission() && hasBlePermission())
+            deliverPendingBlePermissionResult()
         }
     }
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -164,7 +185,7 @@ class MainActivity : ComponentActivity() {
         svc.applyQrText(raw)
             .onSuccess { parsed ->
                 val modeTip = when {
-                    parsed.needsPeerScan() -> "蓝牙配网码，将扫描 WLAN 直连"
+                    parsed.needsPeerScan() -> "蓝牙配网码，将通过蓝牙连接仪表"
                     parsed.recommendedMode() == EasyConnQrParser.LinkMode.WIFI_DIRECT -> "WLAN 直连"
                     else -> "车机热点"
                 }
@@ -184,19 +205,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectEasyConnWithPermission(svc: ProjectionService, mode: EasyConnQrParser.LinkMode) {
-        if (mode == EasyConnQrParser.LinkMode.WIFI_AP || hasWifiPermission()) {
-            svc.connectSavedEasyConn()
-        } else {
-            pendingEasyConnAfterPerm = true
-            permissions.launch(
-                if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-                else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-            )
-        }
+        val needBle = mode == EasyConnQrParser.LinkMode.WIFI_DIRECT && svc.requiresBleProvisioning()
+        requestInstrumentPermissions(needBle) { svc.connectSavedEasyConn() }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingBlePermissionRequestId = savedInstanceState?.getInt(BLE_PERMISSION_REQUEST_KEY, 0) ?: 0
+        val resultId = savedInstanceState?.getInt(BLE_PERMISSION_RESULT_KEY, 0) ?: 0
+        if (resultId > 0) {
+            pendingBlePermissionResult = resultId to
+                    (savedInstanceState?.getBoolean(BLE_PERMISSION_GRANTED_KEY, false) ?: false)
+        }
         enableEdgeToEdge()
         bound = bindService(Intent(this, ProjectionService::class.java), connection, Context.BIND_AUTO_CREATE)
         setContent { CarWithinTheme { Interface() } }
@@ -238,6 +258,25 @@ class MainActivity : ComponentActivity() {
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
+        var handledBlePermissionRequestId by rememberSaveable { mutableStateOf(0) }
+        LaunchedEffect(state.blePermissionRequestId) {
+            val requestId = state.blePermissionRequestId
+            if (requestId <= 0 || requestId == handledBlePermissionRequestId) {
+                return@LaunchedEffect
+            }
+            handledBlePermissionRequestId = requestId
+            if (hasWifiPermission() && hasBlePermission()) {
+                projection?.completeBlePermissionRequest(requestId, true)
+            } else {
+                val requested = instrumentPermissions(needBle = true)
+                if (requested.isEmpty()) {
+                    projection?.completeBlePermissionRequest(requestId, true)
+                } else {
+                    pendingBlePermissionRequestId = requestId
+                    bleProvisioningPermissions.launch(requested)
+                }
+            }
+        }
         fun check(manual: Boolean) {
             if (checking) return
             checking = true
@@ -673,8 +712,12 @@ class MainActivity : ComponentActivity() {
                     onClick = {
                         if (state.carLifeRunning) service.stopCarLife()
                         else {
-                            service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
-                            openCarLink(this@MainActivity, service)
+                            requestInstrumentPermissions(
+                                needBle = state.model.isEasyConn && service.requiresBleProvisioning(),
+                            ) {
+                                service.startCarLife(withInstrument = true, canReconnect = true)
+                                openCarLink(this@MainActivity, service)
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -690,7 +733,7 @@ class MainActivity : ComponentActivity() {
                     state.qrNeedsPeerScan -> buildString {
                         append("SN ").append(state.qrSn.ifBlank { state.qrPeerName }.ifBlank { "-" })
                         if (state.qrModelId.isNotBlank()) append(" · ID ").append(state.qrModelId)
-                        append(" · 扫描直连")
+                        if (state.qrBleAddress.isNotBlank()) append(" · 蓝牙配网") else append(" · 扫描直连")
                     }
                     state.qrSsid.isBlank() -> "点击扫码提取 Wi-Fi 与 ID"
                     else -> buildString {
@@ -872,15 +915,29 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             service.saveQrConfig(ssidInput, pwdInput, macInput, modelIdInput, linkModeInput)
-                            connectEasyConnWithPermission(service, linkModeInput)
+                            if (state.qrNeedsPeerScan && ssidInput.isBlank() && state.qrBleAddress.isBlank()) {
+                                service.record("二维码缺少蓝牙地址，请重新扫码")
+                                scan()
+                            } else {
+                                connectEasyConnWithPermission(service, linkModeInput)
+                            }
                         },
                         enabled = !state.connected && !state.connecting &&
                                 (ssidInput.isNotBlank() || state.qrNeedsPeerScan),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                         shape = RoundedCornerShape(12.dp),
-                    ) { Text(if (state.connected) "仪表已连接" else if (state.connecting) "正在连接…" else "保存并连接仪表") }
+                    ) {
+                        Text(
+                            when {
+                                state.connected -> "仪表已连接"
+                                state.connecting -> "正在连接…"
+                                state.qrNeedsPeerScan && ssidInput.isBlank() -> "蓝牙连接仪表"
+                                else -> "保存并连接仪表"
+                            },
+                        )
+                    }
                     Text(
-                        "扫码会自动提取名称、密码、MAC 与 ModelID。大阳 VRX150 的二维码可能只有型号/SN（蓝牙配网码），其中的 bm 是蓝牙地址，不会拿来当作 WLAN 直连 MAC；扫码后会扫描 P2P 设备供你选择。若列表为空，请先在亿连骑行完成一次连接，再回 CarWithin 点「接管当前已连 WLAN 直连」。",
+                        "扫码会自动提取名称、密码、MAC 与 ModelID。支持蓝牙配网的仪表可以直接点连接：CarWithin 会通过二维码里的 bm 地址完成蓝牙握手，自动获取 WLAN 直连信息并连接仪表。首次连接请保持仪表通电并靠近手机。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -993,12 +1050,56 @@ class MainActivity : ComponentActivity() {
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasBlePermission(): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return true
+        return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestInstrumentPermissions(needBle: Boolean, action: () -> Unit) {
+        if (hasWifiPermission() && (!needBle || hasBlePermission())) {
+            action()
+            return
+        }
+        pendingPermissionAction = action
+        pendingPermissionNeedsBle = needBle
+        permissions.launch(instrumentPermissions(needBle))
+    }
+
+    private fun instrumentPermissions(needBle: Boolean): Array<String> {
+        val requested = mutableListOf<String>()
+        if (!hasWifiPermission()) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                requested += Manifest.permission.NEARBY_WIFI_DEVICES
+            } else {
+                requested += Manifest.permission.ACCESS_FINE_LOCATION
+                requested += Manifest.permission.ACCESS_COARSE_LOCATION
+            }
+        }
+        if (needBle && !hasBlePermission()) {
+            requested += Manifest.permission.BLUETOOTH_SCAN
+            requested += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        return requested.toTypedArray()
+    }
+
     private fun scan() {
-        if (hasWifiPermission()) projection?.scan()
-        else permissions.launch(
-            if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-            else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-        )
+        requestInstrumentPermissions(needBle = false) { projection?.scan() }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt(BLE_PERMISSION_REQUEST_KEY, pendingBlePermissionRequestId)
+        pendingBlePermissionResult?.let { result ->
+            outState.putInt(BLE_PERMISSION_RESULT_KEY, result.first)
+            outState.putBoolean(BLE_PERMISSION_GRANTED_KEY, result.second)
+        }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun deliverPendingBlePermissionResult() {
+        val result = pendingBlePermissionResult ?: return
+        val service = projection ?: return
+        pendingBlePermissionResult = null
+        service.completeBlePermissionRequest(result.first, result.second)
     }
 
     override fun onDestroy() {

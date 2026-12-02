@@ -1,14 +1,17 @@
 package com.example.carwithin
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Binder
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -48,10 +51,17 @@ internal data class ProjectionState(
     val qrIdentityKey: String = "",
     val qrLinkMode: EasyConnQrParser.LinkMode = EasyConnQrParser.LinkMode.WIFI_DIRECT,
     val qrNeedsPeerScan: Boolean = false,
+    val blePermissionRequestId: Int = 0,
     val logs: List<String> = emptyList(),
 )
 
 class ProjectionService : Service() {
+    private data class BlePermissionRequest(
+        val id: Int,
+        val qrKey: String,
+        val owner: CarLifeSession?,
+    )
+
     internal inner class LocalBinder : Binder() {
         val service get() = this@ProjectionService
     }
@@ -65,6 +75,16 @@ class ProjectionService : Service() {
     private var previewSurface: Surface? = null
     private lateinit var p2p: P2pController
     private lateinit var wifiAp: WifiApConnector
+    private var bleProvisioner: BleNetProvisioner? = null
+    private var bleProvisioningQrKey: String = ""
+    private var bleProvisioningGeneration: Int = 0
+    private var bleProvisioningSession: CarLifeSession? = null
+    private var bleFallbackQrKey: String = ""
+    private var bleFallbackSession: CarLifeSession? = null
+    private var bleFallbackArmed: Boolean = false
+    private var nextBlePermissionRequestId: Int =
+        (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+    private var pendingBlePermissionRequest: BlePermissionRequest? = null
     private var route: P2pController.Route? = null
     private var routeQrKey: String = ""
     private var routeTransport: String = ""
@@ -127,6 +147,7 @@ class ProjectionService : Service() {
             override fun connectionStatus(message: String, connecting: Boolean) {
                 mutableState.update { it.copy(connection = message, connecting = connecting) }
             }
+            override fun connectionFailed(message: String) = onP2pConnectionFailed(message)
         })
         wifiAp = WifiApConnector(this, object : WifiApConnector.Listener {
             override fun log(message: String) = record(message)
@@ -149,6 +170,128 @@ class ProjectionService : Service() {
         pendingQrKey = ""
         pendingBindConfirmed = false
         pendingTransport = ""
+    }
+
+    private fun armBleFallback(qrKey: String, owner: CarLifeSession? = null) {
+        val current = state.value
+        if (qrKey.isBlank() || !current.qrNeedsPeerScan || current.qrBleAddress.isBlank()) {
+            clearBleFallback()
+            return
+        }
+        bleFallbackQrKey = qrKey
+        bleFallbackSession = owner
+        bleFallbackArmed = true
+    }
+
+    private fun clearBleFallback() {
+        bleFallbackQrKey = ""
+        bleFallbackSession = null
+        bleFallbackArmed = false
+    }
+
+    private fun onP2pConnectionFailed(message: String) {
+        val current = state.value
+        if (!bleFallbackArmed || bleFallbackQrKey != current.qrIdentityKey) return
+        val owner = bleFallbackSession
+        clearBleFallback()
+        if (!current.qrNeedsPeerScan || current.qrBleAddress.isBlank()) return
+        if (owner != null && source !== owner) {
+            record("CarLife 已停止，已取消蓝牙配网回退")
+            return
+        }
+        if (!hasBlePermission()) {
+            requestBlePermissionForProvisioning(owner)
+            return
+        }
+        record("上次保存的 WLAN 直连不可用，改用蓝牙配网：$message")
+        startBleProvisioning(owner)
+    }
+
+    private fun closeBleProvisioning() {
+        bleProvisioningGeneration++
+        bleProvisioner?.close()
+        bleProvisioner = null
+        bleProvisioningQrKey = ""
+        bleProvisioningSession = null
+    }
+
+    private fun hasBlePermission(): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return true
+        return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestBlePermissionForProvisioning(owner: CarLifeSession? = null) {
+        if (hasBlePermission()) return
+        val qrKey = state.value.qrIdentityKey
+        if (qrKey.isBlank()) return
+        val existing = pendingBlePermissionRequest
+        if (existing != null && existing.qrKey == qrKey && existing.owner === owner) return
+        val request = BlePermissionRequest(++nextBlePermissionRequestId, qrKey, owner)
+        pendingBlePermissionRequest = request
+        val message = "需要附近设备权限，才能通过蓝牙重新配网"
+        record(message)
+        mutableState.update {
+            it.copy(
+                blePermissionRequestId = request.id,
+                connecting = false,
+                connection = message,
+                output = message,
+            )
+        }
+    }
+
+    private fun cancelBlePermissionRequest(owner: CarLifeSession? = null) {
+        val request = pendingBlePermissionRequest ?: return
+        if (owner != null && request.owner !== owner) return
+        pendingBlePermissionRequest = null
+        mutableState.update {
+            if (it.blePermissionRequestId == request.id) {
+                it.copy(blePermissionRequestId = 0)
+            } else it
+        }
+    }
+
+    internal fun completeBlePermissionRequest(requestId: Int, granted: Boolean) {
+        val request = pendingBlePermissionRequest ?: return
+        if (request.id != requestId) return
+        pendingBlePermissionRequest = null
+        mutableState.update {
+            if (it.blePermissionRequestId == requestId) {
+                it.copy(blePermissionRequestId = 0)
+            } else it
+        }
+        if (!granted) {
+            record("未授予附近设备权限，已取消蓝牙配网回退")
+            return
+        }
+        val current = state.value
+        if (request.qrKey != current.qrIdentityKey ||
+            !current.qrNeedsPeerScan ||
+            current.qrBleAddress.isBlank()
+        ) {
+            record("二维码已更换，已忽略旧的蓝牙权限结果")
+            return
+        }
+        if (request.owner != null && source !== request.owner) {
+            record("CarLife 已停止，已忽略旧的蓝牙权限结果")
+            return
+        }
+        startBleProvisioning(request.owner)
+    }
+
+    private fun cancelBleProvisioningForQrChange() {
+        val active = bleProvisioner != null || bleProvisioningQrKey.isNotBlank()
+        clearBleFallback()
+        cancelBlePermissionRequest()
+        if (!active) return
+        closeBleProvisioning()
+        clearPendingConnection()
+        p2p.disconnect()
+        val message = "二维码已更换，已取消旧仪表的蓝牙配网"
+        record(message)
+        mutableState.update {
+            it.copy(connecting = false, connection = message, output = message)
+        }
     }
 
     private fun onRouteChanged(next: P2pController.Route?) {
@@ -180,6 +323,13 @@ class ProjectionService : Service() {
             route = null
             routeQrKey = ""
             routeTransport = ""
+            if (bleProvisioningQrKey.isNotBlank() && bleProvisioningQrKey == pendingQrKey) {
+                closeBleProvisioning()
+            }
+            if (pendingBlePermissionRequest?.qrKey == pendingQrKey) {
+                cancelBlePermissionRequest()
+            }
+            clearBleFallback()
             val transport = pendingTransport
             clearPendingConnection()
             main.post { if (transport == "ap") wifiAp.disconnect() else p2p.disconnect() }
@@ -207,6 +357,10 @@ class ProjectionService : Service() {
         )
         routeQrKey = sessionKey
         routeTransport = transport
+        bleProvisioningQrKey = ""
+        bleProvisioningSession = null
+        clearBleFallback()
+        cancelBlePermissionRequest()
         val key = current.model.name
         if (current.model.isEasyConn && RouteBindingPolicy.shouldSaveBinding(
                 true, isNewRequest, current.qrIdentityKey, sessionKey,
@@ -274,7 +428,12 @@ class ProjectionService : Service() {
         return START_NOT_STICKY
     }
 
-    internal fun scan() = p2p.scan()
+    internal fun scan() {
+        closeBleProvisioning()
+        clearBleFallback()
+        cancelBlePermissionRequest()
+        p2p.scan()
+    }
 
     internal fun selectModel(model: InstrumentModel) {
         if (state.value.connecting || route != null) return
@@ -325,12 +484,13 @@ class ProjectionService : Service() {
                 "ModelID=${parsed.modelId().ifEmpty { "-" }}，Channel=${parsed.channel().ifEmpty { "-" }}，" +
                 "SN=${parsed.sn().ifEmpty { "-" }}，MAC=${parsed.mac().ifEmpty { "-" }}，" +
                 "BLE=${parsed.bleAddress().ifEmpty { "-" }}，推荐=${modeLabel}" +
-                (if (parsed.needsPeerScan()) "，无 Wi-Fi 名称：按蓝牙配网码扫描 P2P" else ""),
+                (if (parsed.needsPeerScan()) "，无 Wi-Fi 名称：按蓝牙配网码连接仪表" else ""),
         )
         parsed
     }
 
     internal fun saveQrConfig(parsed: EasyConnQrParser.ParsedQr) {
+        val previous = state.value
         val cleanSsid = parsed.ssid().trim()
         val cleanPwd = parsed.password().trim()
         val cleanMac = EasyConnQrParser.normalizeMac(parsed.mac())
@@ -342,6 +502,9 @@ class ProjectionService : Service() {
         val cleanIdentityKey = buildQrIdentityKey(
             cleanSsid, cleanMac, cleanModel, cleanSn, cleanBleAddress, cleanPeer,
         )
+        if (previous.qrIdentityKey != cleanIdentityKey) {
+            cancelBleProvisioningForQrChange()
+        }
         mutableState.update {
             it.copy(
                 qrSsid = cleanSsid,
@@ -429,6 +592,9 @@ class ProjectionService : Service() {
         } else {
             buildQrIdentityKey(cleanSsid, cleanMac, cleanModel, "", "", cleanPeer)
         }
+        if (previous.qrIdentityKey != cleanIdentityKey) {
+            cancelBleProvisioningForQrChange()
+        }
         mutableState.update {
             it.copy(
                 qrSsid = cleanSsid,
@@ -464,11 +630,22 @@ class ProjectionService : Service() {
         val current = state.value
         val ssid = current.qrSsid.trim()
         if (current.qrNeedsPeerScan) {
-            wifiAp.disconnect()
-            record("二维码只有型号/SN，没有 Wi-Fi 名称：正在扫描 WLAN 直连设备，请选择仪表")
-            mutableState.update {
-                it.copy(connection = "蓝牙配网码：请先在亿连骑行完成一次连接，或在下方选择扫描到的仪表")
+            val saved = savedEasyConnTarget(current)
+            if (saved != null) {
+                wifiAp.disconnect()
+                if (p2p.connect(saved, true, true)) {
+                    armBleFallback(current.qrIdentityKey)
+                    beginConnection(true, "p2p")
+                    return
+                }
             }
+            if (current.qrBleAddress.isNotBlank()) {
+                startBleProvisioning()
+                return
+            }
+            wifiAp.disconnect()
+            record("二维码只有型号/SN，没有蓝牙地址：正在扫描 WLAN 直连设备，请选择仪表")
+            mutableState.update { it.copy(connection = "二维码缺少蓝牙地址，请扫描 WLAN 直连仪表") }
             p2p.scan()
             return
         }
@@ -515,6 +692,140 @@ class ProjectionService : Service() {
         p2p.describeActiveGroup(P2pController.GroupDescriptionListener { callback(it) })
     }
 
+    internal fun requiresBleProvisioning(): Boolean {
+        val current = state.value
+        if (!current.qrNeedsPeerScan || current.qrBleAddress.isBlank()) return false
+        if (route != null) return false
+        return savedEasyConnTarget(current) == null
+    }
+
+    private fun savedEasyConnTarget(current: ProjectionState): Target? {
+        val key = current.model.name
+        val savedName = settings.getString("target_p2p_name_" + key, null) ?: return null
+        val savedMac = settings.getString("target_p2p_mac_" + key, null) ?: return null
+        val savedQrKey = settings.getString("target_p2p_qr_" + key, "").orEmpty()
+        if (savedQrKey.isBlank() || savedQrKey != current.qrIdentityKey) return null
+        if (!current.model.matches(savedName)) return null
+        return runCatching { Target(savedName, savedMac) }.getOrNull()
+    }
+
+    private fun startBleProvisioning(ownerSession: CarLifeSession? = null) {
+        val current = state.value
+        if (current.connecting) return
+        if (!hasBlePermission()) {
+            requestBlePermissionForProvisioning(ownerSession)
+            return
+        }
+        cancelBlePermissionRequest()
+        val address = current.qrBleAddress.trim()
+        if (address.isBlank()) {
+            record("二维码缺少蓝牙配网地址，请重新扫码")
+            mutableState.update { it.copy(connection = "二维码缺少蓝牙配网地址") }
+            return
+        }
+
+        closeBleProvisioning()
+        clearBleFallback()
+        p2p.disconnect()
+        wifiAp.disconnect()
+        val qrKey = current.qrIdentityKey
+        val generation = ++bleProvisioningGeneration
+        bleProvisioningQrKey = qrKey
+        bleProvisioningSession = ownerSession
+        mutableState.update {
+            it.copy(
+                connected = false,
+                connecting = true,
+                connection = "正在通过蓝牙配网，请保持仪表通电…",
+                output = "正在通过蓝牙配网，请保持仪表通电",
+            )
+        }
+        record("开始蓝牙配网：$address")
+
+        var provisioner: BleNetProvisioner? = null
+        val provisionerListener = object : BleNetProvisioner.Listener {
+                override fun onLog(message: String) {
+                    if (generation == bleProvisioningGeneration) record(message)
+                }
+
+                override fun onReady(device: BleProtocolCodec.CarNetDevice) {
+                    if (generation != bleProvisioningGeneration ||
+                        state.value.qrIdentityKey != qrKey ||
+                        bleProvisioner !== provisioner
+                    ) {
+                        provisioner?.close()
+                        return
+                    }
+                    val name = device.name().trim()
+                        .ifBlank { device.ssid().trim() }
+                        .ifBlank { state.value.qrPeerName.trim() }
+                        .ifBlank { "EasyConn" }
+                    val target = runCatching { Target(name, device.mac()) }.getOrNull()
+                    if (target == null) {
+                        bleProvisioner = null
+                        bleProvisioningQrKey = ""
+                        bleProvisioningSession = null
+                        record("蓝牙配网成功，但仪表返回的 WLAN 直连信息无效")
+                        mutableState.update {
+                            it.copy(
+                                connecting = false,
+                                connection = "仪表返回的 WLAN 直连信息无效",
+                                output = "仪表返回的 WLAN 直连信息无效",
+                            )
+                        }
+                        return
+                    }
+                    record("蓝牙配网成功：${target.name()} ${target.mac()}，正在建立 WLAN 直连")
+                    mutableState.update {
+                        it.copy(connection = "正在连接 ${target.name()}…", connecting = true)
+                    }
+                    if (!p2p.connect(target, false, true)) {
+                        bleProvisioner = null
+                        bleProvisioningQrKey = ""
+                        bleProvisioningSession = null
+                        clearBleFallback()
+                        record("蓝牙配网成功，但 P2P 连接未能启动，请检查 Wi-Fi 与定位权限")
+                        mutableState.update {
+                            it.copy(
+                                connecting = false,
+                                connection = "P2P 连接未能启动，请检查 Wi-Fi 与定位权限",
+                                output = "P2P 连接未能启动，请检查 Wi-Fi 与定位权限",
+                            )
+                        }
+                        return
+                    }
+                    beginConnection(true, "p2p")
+                    bleProvisioner = null
+                }
+
+                override fun onError(message: String) {
+                    if (generation != bleProvisioningGeneration ||
+                        state.value.qrIdentityKey != qrKey ||
+                        bleProvisioner !== provisioner
+                    ) {
+                        provisioner?.close()
+                        return
+                    }
+                    bleProvisioner = null
+                    bleProvisioningQrKey = ""
+                    bleProvisioningSession = null
+                    clearBleFallback()
+                    record("蓝牙配网失败：$message")
+                    mutableState.update {
+                        it.copy(connecting = false, connection = message, output = message)
+                    }
+                    if (state.value.qrNeedsPeerScan) {
+                        record("已改为扫描 WLAN 直连设备，可在列表中手动选择仪表")
+                        p2p.scan()
+                    }
+                }
+            }
+        val created = BleNetProvisioner(this, address, provisionerListener)
+        provisioner = created
+        bleProvisioner = created
+        created.start()
+    }
+
     internal fun adoptCurrentWifi() {
         p2p.disconnect()
         beginConnection(true, "ap")
@@ -523,6 +834,9 @@ class ProjectionService : Service() {
 
     internal fun disconnect() {
         clearPendingConnection()
+        closeBleProvisioning()
+        clearBleFallback()
+        cancelBlePermissionRequest()
         p2p.disconnect()
         wifiAp.disconnect()
     }
@@ -574,14 +888,7 @@ class ProjectionService : Service() {
         }
         val key = model.name
         val savedTarget = if (model.isEasyConn) {
-            val savedName = settings.getString("target_p2p_name_" + key, null)
-            val savedMac = settings.getString("target_p2p_mac_" + key, null)
-            val savedQrKey = settings.getString("target_p2p_qr_" + key, "").orEmpty()
-            if (savedQrKey.isNotBlank() && savedQrKey == current.qrIdentityKey &&
-                savedName != null && savedMac != null && model.matches(savedName)
-            ) {
-                runCatching { Target(savedName, savedMac) }.getOrNull()
-            } else null
+            savedEasyConnTarget(current)
         } else {
             val savedName = settings.getString("target_name_" + key, null)
             val savedMac = settings.getString("target_mac_" + key, null)
@@ -595,12 +902,23 @@ class ProjectionService : Service() {
                 if (savedTarget != null && canReconnect && !current.connecting) {
                     mutableState.update { it.copy(output = "正在重连上次确认的仪表 " + savedTarget.name()) }
                     record("CarLife 自动输出 · 重连上次确认的仪表 " + savedTarget.name())
-                    if (p2p.connect(savedTarget, true, true)) beginConnection(true, "p2p")
+                    if (p2p.connect(savedTarget, true, true)) {
+                        armBleFallback(current.qrIdentityKey, source)
+                        beginConnection(true, "p2p")
+                    } else if (current.qrBleAddress.isNotBlank()) {
+                        startBleProvisioning(source)
+                    }
                     return
                 }
-                mutableState.update { it.copy(output = "蓝牙配网码：正在扫描 WLAN 直连，请选择仪表") }
-                record("CarLife 自动输出 · 二维码不含 Wi-Fi 名称，扫描 WLAN 直连设备")
-                if (!current.connecting) p2p.scan()
+                if (current.qrBleAddress.isNotBlank()) {
+                    mutableState.update { it.copy(output = "蓝牙配网码：正在通过蓝牙连接仪表") }
+                    record("CarLife 自动输出 · 二维码不含 Wi-Fi 名称，通过蓝牙配网")
+                    if (!current.connecting) startBleProvisioning(source)
+                } else {
+                    mutableState.update { it.copy(output = "蓝牙配网码：正在扫描 WLAN 直连，请选择仪表") }
+                    record("CarLife 自动输出 · 二维码缺少蓝牙地址，扫描 WLAN 直连设备")
+                    if (!current.connecting) p2p.scan()
+                }
                 return
             }
             if (current.qrLinkMode == EasyConnQrParser.LinkMode.WIFI_AP) {
@@ -637,7 +955,12 @@ class ProjectionService : Service() {
         mutableState.update { it.copy(output = message) }
         record("CarLife 自动输出 · " + message)
         if (savedTarget != null && canReconnect && !state.value.connecting) {
-            if (p2p.connect(savedTarget, true, model.isEasyConn)) beginConnection(true, "p2p")
+            if (p2p.connect(savedTarget, true, model.isEasyConn)) {
+                if (model.isEasyConn) armBleFallback(current.qrIdentityKey, source)
+                beginConnection(true, "p2p")
+            } else if (model.isEasyConn && current.qrNeedsPeerScan && current.qrBleAddress.isNotBlank()) {
+                startBleProvisioning(source)
+            }
         }
     }
 
@@ -647,6 +970,14 @@ class ProjectionService : Service() {
 
     private fun finishSource(session: CarLifeSession, message: String) {
         if (source !== session) return
+        if (bleFallbackSession === session) {
+            clearBleFallback()
+        }
+        if (bleProvisioningSession === session) {
+            closeBleProvisioning()
+            p2p.disconnect()
+        }
+        cancelBlePermissionRequest(session)
         source = null
         autoOutput = false
         if (!state.value.testPattern) {
@@ -781,6 +1112,9 @@ class ProjectionService : Service() {
         val session = source
         source = null
         session?.close()
+        closeBleProvisioning()
+        clearBleFallback()
+        cancelBlePermissionRequest()
         p2p.close()
         wifiAp.close()
         receiver.shutdownNow()

@@ -21,6 +21,7 @@ public final class P2pController {
         void peers(List<WifiP2pDevice> peers);
         void route(Route route);
         void connectionStatus(String message, boolean connecting);
+        default void connectionFailed(String message) {}
     }
     public interface GroupDescriptionListener {
         void onGroup(GroupInfo info);
@@ -34,7 +35,7 @@ public final class P2pController {
     private boolean relaxedOwnerMatch;
     private Route route;
     private int generation, verification;
-    private boolean closed, connecting, awaitingGroup;
+    private boolean closed, connecting, awaitingGroup, userDisconnect;
     private final BroadcastReceiver receiver=new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a=i.getAction();
@@ -246,6 +247,7 @@ public final class P2pController {
         awaitingGroup=false;
         invalidate();
         updateStatus(message);
+        if (!userDisconnect) listener.connectionFailed(message);
     }
 
     private boolean current(int gen){return !closed&&generation==gen;}
@@ -348,7 +350,12 @@ public final class P2pController {
     }
     private void invalidate(){verification++;route=null;listener.route(null);}
     public void disconnect() {
-        fail("已断开 P2P");
+        userDisconnect = true;
+        try {
+            fail("已断开 P2P");
+        } finally {
+            userDisconnect = false;
+        }
         if(ready()){
             manager.cancelConnect(channel,null);
             manager.requestGroupInfo(channel,group->{

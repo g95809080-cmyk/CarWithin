@@ -1,6 +1,6 @@
 # 大阳 VRX150 Android 适配记录
 
-日期：2026-12-02 · 基线：CarWithin Android 1.0.0 + PR #92 · 状态：视频/音频协议已接入，待 VRX150 实车验证
+日期：2026-12-02 · 基线：CarWithin Android 1.0.0 + PR #92 · 状态：视频/音频协议与 BLE 首次配网已接入，待 VRX150 实车验证
 
 ## 目标链路
 
@@ -21,7 +21,9 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 - 身份包回显仪表的 `supportFunction` / `supportFunctionEx`，包名对应亿连骑行时 `versionCode=37`、`appVersionFingerPrint=5.2.0`。
 - 身份包回显仪表上报的 `supportFunction`；仪表带 `supportFunctionEx` 时一并回显。
 - 二维码完整解析官方 `name` / `sn` / `channel` 字段；`name` 作为 Wi-Fi Direct 的设备名参与匹配，`ssid` 仍用于热点模式。
-- 兼容 `action & 0x80` 的 BLE Net 配网码：这类码可能只有 `modelid/sn/action/bm`，没有 `ssid/name/pwd`。`bm` 单独保存为蓝牙地址，不作为 WLAN 直连 MAC；CarWithin 会扫描 P2P 设备供用户选择，不伪造 Wi-Fi 名称。
+- 兼容 `action & 0x80` 的 BLE Net 配网码：这类码可能只有 `modelid/sn/action/bm`，没有 `ssid/name/pwd`。`bm` 单独保存为蓝牙地址，不作为 WLAN 直连 MAC。
+- 首次连接不再要求用户先去亿连骑行手动建网。CarWithin 会按 `bm` 连接仪表 GATT，发送 PhoneInfo，解析建网通知；VRX150 的 `status=1 / mode=8` 会进入 WLAN 直连发现并连接仪表。仪表仍要求手机热点时会给出明确提示。
+- BLE 配网结果与二维码、投屏会话和操作代次绑定。换码、停止 CarLife、超时或取消后，旧仪表迟到的通知不会重新建网或出画。
 - 时间同步补上官方字段 `dateTime`，格式为 `dd.MM.yyyy HH:mm:ss:SSS`。
 - 采集配置回包按官方 SDK 规则输出 8 或 9 字节：`supportExtendProtocol=0` 时不附加扩展字节。
 - `wantEncoder=0` 时按官方 SDK 回 `1`；仪表明确给了 1/2/4 时原样回显。
@@ -34,9 +36,11 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 
 1. 手机安装测试 APK，授予附近设备、定位、相机和通知权限；小米系统里把 CarWithin 的省电策略设为「无限制」。
 2. 仪表停在带 Wi-Fi 二维码的「手机互联 / 投屏导航」页面，确认页面上的 Wi-Fi 已开启。
-3. CarWithin → 当前输出 → 大阳 VRX150（亿连）→ 扫码配对仪表。纯 BLE 配网码没有 Wi-Fi 名称时，会在「仪表投屏」页列出扫描到的 P2P 设备，选择仪表即可；列表为空时先在亿连骑行完成一次连接，再回 CarWithin 点「接管当前已连 WLAN 直连」。普通直连码仍会按 SSID/name 自动匹配，热点码则填写 SSID、密码和 MAC 并选择「车机热点」。
+3. CarWithin → 当前输出 → 大阳 VRX150（亿连）→ 扫码配对仪表。纯 BLE 配网码没有 Wi-Fi 名称时，点「蓝牙连接仪表」，保持仪表通电并靠近手机。CarWithin 会完成 GATT 建网并自动连接仪表；也可以在扫描列表里手动选择，或接管亿连骑行已经建立的 WLAN 直连。普通直连码仍会按 SSID/name 自动匹配，热点码则填写 SSID、密码和 MAC 并选择「车机热点」。
 4. 回到首页点「启动本机 CarLife」，按提示进入小米 CarWith 或百度 CarLife+，选择无线连接并点「开始连接」。
 5. 手机出现 CarLife 画面后回到 CarWithin。日志里应依次出现：
+   - `正在连接仪表蓝牙` 或 `仪表支持蓝牙建网`
+   - `仪表要求 WLAN 直连，开始发现 P2P`
    - `mDNS 发现 _EasyConn._tcp.` 或 `仪表接受投屏探测`
    - `仪表身份已验证`
    - `仪表协商画布：...`
@@ -76,7 +80,7 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 
 ## 已知边界
 
-- 还没有 VRX150 实车日志，`800×480` 是 5 寸 TFT 的合理默认值，最终以仪表上报为准。
+- BLE GATT 首次配网已完成两台小米 13 的扫码、建网请求和失败回退测试，但还没有 VRX150 实车日志；`800×480` 是 5 寸 TFT 的合理默认值，最终以仪表上报为准。
 - 已并入 PR #118 的最小音频补丁：CarLife MEDIA/TTS 的 PCM 会通过 `AudioTrack` 播放，优先路由到蓝牙 A2DP/BLE、耳机或扬声器。实际路由仍取决于手机系统和当前音频设备。
 - 触控/手把按键回传未实现，所有操作在手机端完成。
 - 小米 CarWith 的入口和后台策略因系统版本而异；如果 CarWith 拉不起来，可安装独立版百度 CarLife+ 作为输入源。
@@ -85,9 +89,9 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 ## 构建产物
 
 - APK：`release/CarWithin-Android-VRX150-debug.apk`
-- 版本：`1.0.9 (6)`，applicationId `com.xmz28.carwithin`
-- 大小：14,067,775 字节
-- SHA-256：`039BC319F12D27E4F791A9BFC2F85F7DE57719A185D9925E09E995A21B375568`
+- 版本：`1.0.10 (7)`，applicationId `com.xmz28.carwithin`
+- 大小：14,198,979 字节
+- SHA-256：`58C1F1775DCF6BD4480622A28556E9FCA09CD66904AD448FB3FE6890BB58DD91`
 - 版本号高于上游 `1.0.7 (3)`，避免启动时被原作者的更新提示遮住。
 
 ## 发布与支持

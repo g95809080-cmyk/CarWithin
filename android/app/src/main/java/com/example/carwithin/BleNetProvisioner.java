@@ -1,0 +1,617 @@
+package com.example.carwithin;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothStatusCodes;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * EasyConn BLE-Net first-time provisioning.
+ *
+ * <p>The dashboard QR only carries the BLE MAC. The phone connects to that GATT service, sends
+ * a small client-info frame, then asks the dashboard to build a network. The dashboard replies
+ * with the actual WLAN-direct MAC/SSID, which can then be handed to {@link P2pController}.</p>
+ */
+@SuppressLint("MissingPermission")
+public final class BleNetProvisioner {
+    public interface Listener {
+        void onLog(String message);
+        void onReady(BleProtocolCodec.CarNetDevice device);
+        void onError(String message);
+    }
+
+    private static final UUID SERVICE_PRIMARY = UUID.fromString("0000b360-d6d8-c7ec-bdf0-eab1bfc6bcbc");
+    private static final UUID SERVICE_FFF0 = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb");
+    private static final UUID SERVICE_6967 = UUID.fromString("00006967-0000-1000-8000-00805f9b34fb");
+    private static final UUID CHARACTERISTIC_V1 = UUID.fromString("0000b362-d6d8-c7ec-bdf0-eab1bfc6bcbc");
+    private static final UUID CHARACTERISTIC_V2_NOTIFY = UUID.fromString("0000b364-d6d8-c7ec-bdf0-eab1bfc6bcbc");
+    private static final UUID CHARACTERISTIC_V2_WRITE = UUID.fromString("0000b363-d6d8-c7ec-bdf0-eab1bfc6bcbc");
+    private static final UUID CHARACTERISTIC_V3 = UUID.fromString("0000b364-d6d8-c7ec-bdf0-eab1bfc6bcbc");
+    private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+
+    private static final List<UUID> SERVICE_CANDIDATES = List.of(
+            SERVICE_PRIMARY, SERVICE_FFF0, SERVICE_6967
+    );
+
+    private static final long TOTAL_TIMEOUT_MS = 45_000L;
+    private static final long SERVICE_TIMEOUT_MS = 15_000L;
+    private static final long HANDSHAKE_FALLBACK_MS = 4_500L;
+    private static final long WRITE_TIMEOUT_MS = 5_000L;
+
+    private final Context context;
+    private final String mac;
+    private final Listener listener;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final BleProtocolCodec.Parser parser = new BleProtocolCodec.Parser();
+    private final ArrayDeque<byte[]> writeQueue = new ArrayDeque<>();
+
+    private BluetoothGatt gatt;
+    private BluetoothGattCharacteristic notifyCharacteristic;
+    private BluetoothGattCharacteristic writeCharacteristic;
+    private boolean notifyIndicates;
+    private int mtu = 23;
+    private int writeGeneration;
+    private int writeBusyRetries;
+    private boolean writeInFlight;
+    private boolean notificationsEnabled;
+    private boolean phoneInfoSent;
+    private boolean buildRequestSent;
+    private int buildRequestRetries;
+    private boolean started;
+    private boolean ready;
+    private boolean finished;
+
+    private final Runnable totalTimeout = () -> fail("蓝牙配网超时，请确认仪表通电并靠近手机后重试");
+    private final Runnable serviceTimeout = () -> fail("蓝牙服务发现超时，请确认仪表蓝牙已开启");
+    private final Runnable handshakeFallback = () -> {
+        if (finished || buildRequestSent) return;
+        log("未收到 0x30 握手响应，继续发送建网请求");
+        sendBuildNetRequest();
+    };
+
+    public BleNetProvisioner(Context context, String mac, Listener listener) {
+        this.context = context.getApplicationContext();
+        this.mac = mac == null ? "" : mac.trim().toLowerCase(java.util.Locale.ROOT);
+        this.listener = listener;
+    }
+
+    public void start() {
+        if (started) return;
+        started = true;
+        if (Build.VERSION.SDK_INT >= 31
+                && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) {
+            fail("请先授予附近设备权限，再通过蓝牙连接仪表");
+            return;
+        }
+
+        BluetoothManager manager = (BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE);
+        BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+        if (adapter == null) {
+            fail("此手机不支持蓝牙 LE");
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            fail("请先打开手机蓝牙，再连接仪表");
+            return;
+        }
+        if (!mac.matches("(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")) {
+            fail("二维码中的蓝牙地址无效：" + mac + "（长度 " + mac.length() + "）");
+            return;
+        }
+
+        final BluetoothDevice device;
+        try {
+            device = adapter.getRemoteDevice(mac.toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            fail("系统无法解析蓝牙地址 " + mac + "：" + safeMessage(error));
+            return;
+        }
+
+        log("正在通过蓝牙连接仪表 " + mac + "…");
+        main.postDelayed(totalTimeout, TOTAL_TIMEOUT_MS);
+        try {
+            gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
+        } catch (RuntimeException error) {
+            fail("无法发起蓝牙连接：" + safeMessage(error));
+            return;
+        }
+        if (gatt == null) {
+            fail("蓝牙连接没有建立，请确认仪表已通电");
+        }
+    }
+
+    public void close() {
+        finished = true;
+        main.removeCallbacksAndMessages(null);
+        writeQueue.clear();
+        closeGatt();
+    }
+
+    private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+        @Override
+        public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
+            main.post(() -> handleConnectionState(status, newState));
+        }
+
+        @Override
+        public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+            main.post(() -> handleServicesDiscovered(status));
+        }
+
+        @Override
+        public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
+            main.post(() -> handleDescriptorWrite(descriptor, status));
+        }
+
+        @Override
+        public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
+            main.post(() -> {
+                if (finished) return;
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    BleNetProvisioner.this.mtu = Math.max(23, mtu);
+                    log("蓝牙 MTU 已协商为 " + BleNetProvisioner.this.mtu);
+                }
+            });
+        }
+
+        @Override
+        public void onCharacteristicWrite(
+                BluetoothGatt gatt,
+                BluetoothGattCharacteristic characteristic,
+                int status
+        ) {
+            main.post(() -> handleCharacteristicWrite(status));
+        }
+
+        @Override
+        public void onCharacteristicChanged(
+                BluetoothGatt gatt,
+                BluetoothGattCharacteristic characteristic,
+                byte[] value
+        ) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                final byte[] snapshot = value == null ? null : value.clone();
+                main.post(() -> handleNotification(snapshot));
+            }
+        }
+
+        @Override
+        public void onCharacteristicChanged(
+                BluetoothGatt gatt,
+                BluetoothGattCharacteristic characteristic
+        ) {
+            if (Build.VERSION.SDK_INT < 33) {
+                final byte[] value = characteristic.getValue();
+                final byte[] snapshot = value == null ? null : value.clone();
+                main.post(() -> handleNotification(snapshot));
+            }
+        }
+    };
+
+    private void handleConnectionState(int status, int newState) {
+        if (finished) return;
+        if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+            log("仪表蓝牙已连接，正在发现服务");
+            try {
+                gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+            } catch (RuntimeException ignored) {
+                // Some vendor stacks reject the priority request; service discovery can continue.
+            }
+            main.removeCallbacks(serviceTimeout);
+            main.postDelayed(serviceTimeout, SERVICE_TIMEOUT_MS);
+            if (!gatt.discoverServices()) {
+                fail("无法读取仪表蓝牙服务");
+            }
+            return;
+        }
+        if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            fail("仪表蓝牙连接已断开（status=" + status + "）");
+        }
+    }
+
+    private void handleServicesDiscovered(int status) {
+        if (finished) return;
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            fail("发现仪表蓝牙服务失败（status=" + status + "）");
+            return;
+        }
+        main.removeCallbacks(serviceTimeout);
+
+        Endpoint endpoint = selectEndpoint();
+        if (endpoint == null) {
+            fail("未找到亿连蓝牙服务，请确认仪表已打开蓝牙配对");
+            return;
+        }
+        notifyCharacteristic = endpoint.notification;
+        writeCharacteristic = endpoint.writer;
+        notifyIndicates = endpoint.indicates;
+        log("已选择 " + endpoint.label + " 通知=" + endpoint.notification.getUuid()
+                + " 写入=" + endpoint.writer.getUuid());
+
+        if (gatt.requestMtu(200)) {
+            log("正在协商蓝牙 MTU");
+        } else {
+            log("蓝牙 MTU 请求未发送，将使用默认 23");
+        }
+
+        if (!gatt.setCharacteristicNotification(notifyCharacteristic, true)) {
+            fail("无法开启仪表蓝牙通知");
+            return;
+        }
+        BluetoothGattDescriptor descriptor = notifyCharacteristic.getDescriptor(CCCD);
+        if (descriptor == null) {
+            fail("仪表蓝牙通知缺少 CCCD");
+            return;
+        }
+        byte[] value = notifyIndicates
+                ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
+        int result;
+        if (Build.VERSION.SDK_INT >= 33) {
+            result = gatt.writeDescriptor(descriptor, value);
+        } else {
+            descriptor.setValue(value);
+            result = gatt.writeDescriptor(descriptor) ? BluetoothGatt.GATT_SUCCESS : -1;
+        }
+        if (result != BluetoothGatt.GATT_SUCCESS) {
+            fail("无法订阅仪表蓝牙通知（status=" + result + "）");
+        }
+        main.postDelayed(serviceTimeout, SERVICE_TIMEOUT_MS);
+    }
+
+    private void handleDescriptorWrite(BluetoothGattDescriptor descriptor, int status) {
+        if (finished) return;
+        if (descriptor.getUuid() == null || !CCCD.equals(descriptor.getUuid())) return;
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            fail("订阅仪表蓝牙通知失败（status=" + status + "）");
+            return;
+        }
+        main.removeCallbacks(serviceTimeout);
+        notificationsEnabled = true;
+        log("仪表蓝牙通知已开启，准备发送手机信息");
+        main.postDelayed(this::sendPhoneInfo, 1_000L);
+    }
+
+    private void sendPhoneInfo() {
+        if (finished || !notificationsEnabled || phoneInfoSent) return;
+        phoneInfoSent = true;
+        String androidId = Settings.Secure.getString(
+                context.getContentResolver(), Settings.Secure.ANDROID_ID);
+        String phoneId = androidId == null || androidId.isBlank()
+                ? UUID.randomUUID().toString() : androidId;
+        log("发送 0x30 手机信息");
+        if (!enqueueFrame(BleProtocolCodec.COMMAND_CLIENT_INFO,
+                BleProtocolCodec.phoneInfoPayload(phoneId))) {
+            fail("无法发送 0x30 手机信息");
+            return;
+        }
+        main.postDelayed(handshakeFallback, HANDSHAKE_FALLBACK_MS);
+    }
+
+    private void handleNotification(byte[] value) {
+        if (finished || value == null || value.length == 0) return;
+        List<BleProtocolCodec.Frame> frames;
+        try {
+            frames = parser.feed(value);
+        } catch (RuntimeException error) {
+            log("蓝牙数据解析失败：" + safeMessage(error));
+            return;
+        }
+        for (BleProtocolCodec.Frame frame : frames) {
+            handleFrame(frame);
+        }
+    }
+
+    private void handleFrame(BleProtocolCodec.Frame frame) {
+        if (finished) return;
+        int command = frame.command();
+        if (command == BleProtocolCodec.COMMAND_CLIENT_INFO) {
+            main.removeCallbacks(handshakeFallback);
+            int support;
+            try {
+                support = BleProtocolCodec.handshakeSupportFunction(frame.payload());
+            } catch (Exception error) {
+                log("0x30 握手响应格式异常：" + safeMessage(error));
+                if (!buildRequestSent) sendBuildNetRequest();
+                return;
+            }
+            if (support < 0) {
+                log("0x30 握手响应缺少 supportFunction，继续尝试建网");
+            } else if ((support & 2) == 0) {
+                fail("仪表未声明支持蓝牙建网（supportFunction=" + support + "）");
+                return;
+            } else {
+                log("仪表支持蓝牙建网（supportFunction=" + support + "）");
+            }
+            sendBuildNetRequest();
+            return;
+        }
+        if (command == BleProtocolCodec.COMMAND_BUILD_NET) {
+            main.removeCallbacks(handshakeFallback);
+            handleBuildNet(frame.payload());
+            return;
+        }
+        if (command == BleProtocolCodec.COMMAND_CAR_NET_INFO) {
+            log("收到 0x53 车机网络信息：" + BleProtocolCodec.carNetInfoJson(frame.payload()));
+        }
+    }
+
+    private void sendBuildNetRequest() {
+        if (finished || buildRequestSent) return;
+        if (!notificationsEnabled || writeCharacteristic == null) return;
+        buildRequestSent = true;
+        phoneInfoSent = true;
+        log("发送 0x50 建网请求");
+        if (!enqueueFrame(BleProtocolCodec.COMMAND_BUILD_NET, new byte[0])) {
+            fail("无法发送 0x50 建网请求");
+        }
+    }
+
+    private void handleBuildNet(byte[] payload) {
+        final BleProtocolCodec.BuildNetStatus status;
+        try {
+            status = BleProtocolCodec.parseBuildNetStatus(payload);
+        } catch (Exception error) {
+            fail("0x50 建网响应格式异常：" + safeMessage(error));
+            return;
+        }
+        log("0x50 建网状态=" + status.status()
+                + (status.device() == null ? "" : " mode=" + status.device().mode()));
+        if (status.status() == -1) {
+            log("仪表正在等待授权，稍后重试建网请求");
+            if (buildRequestRetries < 1) {
+                buildRequestRetries++;
+                buildRequestSent = false;
+                main.postDelayed(this::sendBuildNetRequest, 2_000L);
+            }
+            return;
+        }
+        if (status.status() == -2) {
+            fail("仪表拒绝了蓝牙建网授权");
+            return;
+        }
+        if (status.status() == 2) {
+            fail("仪表要求连接手机热点；当前版本只支持仪表 WLAN 直连");
+            return;
+        }
+        if (status.status() != 0 && status.status() != 1) {
+            log("尚未收到建网成功状态，继续等待");
+            return;
+        }
+        BleProtocolCodec.CarNetDevice device = status.device();
+        if (device == null) {
+            log("建网响应没有 carNetDeviceInfo，继续等待仪表返回 WLAN 直连信息");
+            return;
+        }
+        if (device.mode() != 8) {
+            log("仪表返回的网络模式不是 WLAN 直连（mode=" + device.mode() + "），继续等待");
+            return;
+        }
+        String deviceMac = device.mac() == null ? "" : device.mac().trim().toLowerCase(java.util.Locale.ROOT);
+        if (!deviceMac.matches("(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+                || deviceMac.equals("02:00:00:00:00:00")) {
+            fail("仪表返回的 WLAN 直连地址无效");
+            return;
+        }
+        if (ready) return;
+        ready = true;
+        finished = true;
+        main.removeCallbacksAndMessages(null);
+        log("蓝牙配网成功：P2P " + deviceMac
+                + (device.ssid().isBlank() ? "" : " SSID=" + device.ssid()));
+        listener.onReady(device);
+        main.postDelayed(this::closeGatt, 1_200L);
+    }
+
+    private Endpoint selectEndpoint() {
+        Endpoint endpoint = serviceEndpoint(SERVICE_PRIMARY, CHARACTERISTIC_V3,
+                CHARACTERISTIC_V3, "EasyConn V3");
+        if (endpoint != null) return endpoint;
+
+        endpoint = serviceEndpoint(SERVICE_PRIMARY, CHARACTERISTIC_V2_NOTIFY,
+                CHARACTERISTIC_V2_WRITE, "EasyConn V2");
+        if (endpoint != null) return endpoint;
+
+        endpoint = serviceEndpoint(SERVICE_PRIMARY, CHARACTERISTIC_V1,
+                CHARACTERISTIC_V1, "EasyConn V1");
+        if (endpoint != null) return endpoint;
+
+        for (UUID serviceUuid : SERVICE_CANDIDATES) {
+            BluetoothGattService service = gatt.getService(serviceUuid);
+            if (service == null) continue;
+            BluetoothGattCharacteristic notify = null;
+            BluetoothGattCharacteristic write = null;
+            for (BluetoothGattCharacteristic characteristic : service.getCharacteristics()) {
+                if (canNotify(characteristic) && notify == null) notify = characteristic;
+                if (canWrite(characteristic) && write == null) write = characteristic;
+            }
+            if (notify != null && write != null) {
+                return new Endpoint(
+                        "EasyConn " + serviceUuid,
+                        notify,
+                        write,
+                        !canNotify(notify) && canIndicate(notify)
+                );
+            }
+        }
+        return null;
+    }
+
+    private Endpoint serviceEndpoint(
+            UUID serviceUuid,
+            UUID notifyUuid,
+            UUID writeUuid,
+            String label
+    ) {
+        BluetoothGattService service = gatt.getService(serviceUuid);
+        if (service == null) return null;
+        BluetoothGattCharacteristic notify = service.getCharacteristic(notifyUuid);
+        BluetoothGattCharacteristic write = service.getCharacteristic(writeUuid);
+        if (notify == null || write == null || !canNotifyOrIndicate(notify) || !canWrite(write)) {
+            return null;
+        }
+        boolean notifyProper = canNotify(notify);
+        if (notifyUuid.equals(writeUuid)) {
+            return new Endpoint(label, notify, write, !notifyProper && canIndicate(notify));
+        }
+        return new Endpoint(label, notify, write, !notifyProper && canIndicate(notify));
+    }
+
+    private static boolean canNotify(BluetoothGattCharacteristic characteristic) {
+        return (characteristic.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
+    }
+
+    private static boolean canIndicate(BluetoothGattCharacteristic characteristic) {
+        return (characteristic.getProperties() & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
+    }
+
+    private static boolean canNotifyOrIndicate(BluetoothGattCharacteristic characteristic) {
+        return canNotify(characteristic) || canIndicate(characteristic);
+    }
+
+    private static boolean canWrite(BluetoothGattCharacteristic characteristic) {
+        int properties = characteristic.getProperties();
+        return (properties & (BluetoothGattCharacteristic.PROPERTY_WRITE
+                | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0;
+    }
+
+    private boolean enqueueFrame(int command, byte[] payload) {
+        if (finished || writeCharacteristic == null) return false;
+        byte[] packet;
+        try {
+            packet = BleProtocolCodec.frame(command, payload);
+        } catch (IllegalArgumentException error) {
+            return false;
+        }
+        int chunkSize = Math.max(20, Math.min(256, mtu) - 3);
+        for (int offset = 0; offset < packet.length; offset += chunkSize) {
+            int end = Math.min(packet.length, offset + chunkSize);
+            writeQueue.add(Arrays.copyOfRange(packet, offset, end));
+        }
+        pumpWrites();
+        return true;
+    }
+
+    private void pumpWrites() {
+        if (finished || writeInFlight || writeCharacteristic == null || gatt == null) return;
+        byte[] chunk = writeQueue.peek();
+        if (chunk == null) return;
+
+        writeInFlight = true;
+        int generation = ++writeGeneration;
+        int properties = writeCharacteristic.getProperties();
+        int writeType = (properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+                ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+        boolean accepted;
+        int status;
+        if (Build.VERSION.SDK_INT >= 33) {
+            status = gatt.writeCharacteristic(writeCharacteristic, chunk, writeType);
+            accepted = status == BluetoothGatt.GATT_SUCCESS;
+        } else {
+            writeCharacteristic.setWriteType(writeType);
+            writeCharacteristic.setValue(chunk);
+            accepted = gatt.writeCharacteristic(writeCharacteristic);
+            status = accepted ? BluetoothGatt.GATT_SUCCESS : -1;
+        }
+        if (!accepted) {
+            writeInFlight = false;
+            if ((status == BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY
+                    || writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                    && writeBusyRetries < 8) {
+                writeBusyRetries++;
+                main.postDelayed(this::pumpWrites, 80L);
+                return;
+            }
+            fail("仪表蓝牙写入失败（status=" + status + "）");
+            return;
+        }
+        writeQueue.removeFirst();
+        writeBusyRetries = 0;
+        if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
+            writeInFlight = false;
+            main.postDelayed(this::pumpWrites, 80L);
+            return;
+        }
+        main.postDelayed(() -> {
+            if (!finished && writeInFlight && writeGeneration == generation) {
+                writeInFlight = false;
+                fail("仪表蓝牙写入超时");
+            }
+        }, WRITE_TIMEOUT_MS);
+    }
+
+    private void handleCharacteristicWrite(int status) {
+        if (finished || !writeInFlight) return;
+        writeInFlight = false;
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            fail("仪表蓝牙写入失败（status=" + status + "）");
+            return;
+        }
+        pumpWrites();
+    }
+
+    private void fail(String message) {
+        if (finished) return;
+        finished = true;
+        main.removeCallbacksAndMessages(null);
+        writeQueue.clear();
+        listener.onError(message == null || message.isBlank()
+                ? "蓝牙配网失败，请重试" : message);
+        closeGatt();
+    }
+
+    private void closeGatt() {
+        final BluetoothGatt current = gatt;
+        gatt = null;
+        notifyCharacteristic = null;
+        writeCharacteristic = null;
+        if (current == null) return;
+        try {
+            current.disconnect();
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            current.close();
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void log(String message) {
+        if (message == null || message.isBlank()) return;
+        listener.onLog(message);
+    }
+
+    private static String safeMessage(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
+    }
+
+    private record Endpoint(
+            String label,
+            BluetoothGattCharacteristic notification,
+            BluetoothGattCharacteristic writer,
+            boolean indicates
+    ) {}
+}
