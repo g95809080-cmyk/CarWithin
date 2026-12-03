@@ -10,12 +10,12 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 从 [本仓库 GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
-大阳 VRX150 实车出画验证前，Android 适配版使用 `1.0.7-beta.N` 形式；当前发布为 `1.0.7-beta.2`。`versionCode` 只用于 Android 安装和更新排序，不代表公开版本号。
+大阳 VRX150 实车出画验证前，Android 适配版使用 `1.0.7-beta.N`。`versionCode` 用于 Android 安装和更新排序。
 
 ## 开始使用
 
 1. 打开手机 Wi-Fi，让仪表进入其投屏或导航互联模式。
-2. 在 CarWithin 首页打开「当前输出」，选择仪表类型，扫描并连接自己的仪表。首次扫描按系统提示授予附近设备或位置权限。
+2. 在 CarWithin 首页打开「当前输出」，选择仪表类型，扫描并连接自己的仪表。首次扫描按系统提示授予附近设备或位置权限。VRX150 扫码后请停留在 CarWithin，等待蓝牙配网和手机热点就绪。
 3. 回首页点「启动本机 CarLife」。小米手机需要先在 CarWith 设置里打开「连接与提示」；如果开关关闭，CarWithin 会在等待 8 秒后自动打开设置页，打开开关并返回即可自动重试。连接成功后可以回 CarWithin 查看界面或切换全屏，后续启动也会尝试重连上次成功连接的仪表。
 4. 无画面时，从「当前输出」先测试动态测试图。使用结束后，在首页停止 CarLife。
 

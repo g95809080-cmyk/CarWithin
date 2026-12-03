@@ -2,6 +2,7 @@ package com.example.carwithin;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertEquals;
 
 import org.junit.Test;
 
@@ -95,6 +96,45 @@ public class PhoneHotspotSubnetTest {
                 ipv4("10.100.234.36"),
                 24
         ));
+    }
+
+    @Test
+    public void generatedP2pCredentialsMatchAndroidDirectSpec() {
+        for (int i = 0; i < 20; i++) {
+            String ssid = PhoneHotspotController.generateP2pSsid();
+            String passphrase = PhoneHotspotController.generateP2pPassphrase();
+            assertTrue("unexpected SSID: " + ssid, PhoneHotspotController.isValidP2pNetworkName(ssid));
+            assertTrue(ssid.startsWith("DIRECT-CW-"));
+            assertEquals(8, passphrase.length());
+            assertTrue(passphrase.matches("[a-z0-9]{8}"));
+        }
+        assertFalse(PhoneHotspotController.isValidP2pNetworkName("Easyconn_AP-1234"));
+        assertFalse(PhoneHotspotController.isValidP2pNetworkName("DIRECT-1-short"));
+    }
+
+    @Test
+    public void bleIpIncludedOnlyForP2pGroupCredentials() throws Exception {
+        Inet4Address local = ipv4("192.168.49.1");
+        PhoneHotspotController.Credentials p2p = new PhoneHotspotController.Credentials(
+                "DIRECT-CW-123456",
+                "abcd1234",
+                "WPA2",
+                local,
+                "p2p-wlan0-0",
+                24,
+                PhoneHotspotController.Mode.P2P_GROUP
+        );
+        PhoneHotspotController.Credentials lohs = new PhoneHotspotController.Credentials(
+                "AndroidShare_1234",
+                "abcd1234",
+                "WPA2",
+                ipv4("10.100.234.36"),
+                "wlan2",
+                24,
+                PhoneHotspotController.Mode.LOCAL_ONLY_HOTSPOT
+        );
+        assertEquals("192.168.49.1", p2p.bleIp());
+        assertEquals("", lohs.bleIp());
     }
 
     private static Inet4Address ipv4(String value) throws Exception {

@@ -226,11 +226,6 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        val service = projection
-        if (service != null) {
-            handleCarLifeRetryOnResume(service)
-            handleCarLifeSettingsRequest(service)
-        }
     }
 
     override fun onPause() {
@@ -264,10 +259,18 @@ class MainActivity : ComponentActivity() {
         var supportQr by remember { mutableStateOf<SupportQr?>(null) }
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
-        LaunchedEffect(state.carLifeFallbackStage, resumed, service) {
+        LaunchedEffect(
+            state.carLifeFallbackStage, state.phoneHotspotStartRequestId,
+            state.connecting, state.blePermissionRequestId, state.awaitingInstrumentChoice, resumed, service,
+        ) {
             if (resumed && service != null) {
-                handleCarLifeRetryOnResume(service)
-                handleCarLifeSettingsRequest(service)
+                service.startPendingPhoneHotspot(state.phoneHotspotStartRequestId)
+                if (service.beginCarLifeAfterInstrument()) {
+                    openCarLink(this@MainActivity, service)
+                } else {
+                    handleCarLifeRetryOnResume(service)
+                    handleCarLifeSettingsRequest(service)
+                }
             }
         }
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
@@ -567,14 +570,17 @@ class MainActivity : ComponentActivity() {
                                 Group("CarLife") {
                                     Setting(Icons.AutoMirrored.Outlined.ArrowForward, Blue, "仅连接 CarLife", enabled = !state.carLifeRunning && service != null) {
                                         service?.let {
-                                            it.startCarLife()
-                                            openCarLink(this@MainActivity, it)
+                                            if (it.startCarLife()) openCarLink(this@MainActivity, it)
                                         }
                                     }
                                     Rule()
                                     Setting(Icons.Outlined.Share, Indigo, "复制全部连接日志", enabled = state.logs.isNotEmpty()) {
                                         val cm = getSystemService(android.content.ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("CarWithinLogs", state.logs.joinToString("\n")))
+                                        val header = "CarWithin ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · " +
+                                            "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}"
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText(
+                                            "CarWithinLogs", state.logs.joinToString("\n", prefix = "$header\n"),
+                                        ))
                                         android.widget.Toast.makeText(this@MainActivity, "已复制 ${state.logs.size} 条日志", android.widget.Toast.LENGTH_SHORT).show()
                                     }
                                 }
@@ -731,8 +737,9 @@ class MainActivity : ComponentActivity() {
                             requestInstrumentPermissions(
                                 needBle = state.model.isEasyConn && service.requiresBleProvisioning(),
                             ) {
-                                service.startCarLife(withInstrument = true, canReconnect = true)
-                                openCarLink(this@MainActivity, service)
+                                if (service.startCarLife(withInstrument = true, canReconnect = true)) {
+                                    openCarLink(this@MainActivity, service)
+                                }
                             }
                         }
                     },

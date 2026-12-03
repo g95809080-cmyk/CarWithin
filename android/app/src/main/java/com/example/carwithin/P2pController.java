@@ -10,6 +10,7 @@ import android.net.wifi.p2p.*;
 import android.os.*;
 import java.net.*;
 import java.util.*;
+import java.util.function.Consumer;
 
 /** All manager callbacks and state live on the main thread. Never expose a route before owner validation. */
 @SuppressLint("MissingPermission")
@@ -33,10 +34,14 @@ public final class P2pController {
     private WifiP2pManager.Channel channel;
     private Target target;
     private boolean relaxedOwnerMatch;
+    private String ownedGroupName = "";
+    private String ownedOwnerAddress = "";
     private Route route;
     private int generation, verification;
     private boolean closed, connecting, awaitingGroup, userDisconnect;
+    private String submittedPeerAddress = "";
     private boolean wifiDirectWarningShown;
+    private ClientGroupRemoval clientGroupRemoval;
     private final BroadcastReceiver receiver=new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a=i.getAction();
@@ -48,7 +53,11 @@ public final class P2pController {
             else if(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(a)) {
                 NetworkInfo info=i.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO);
                 if(info!=null && !info.isConnected()) {
-                    if(route!=null)fail("P2P 链路已断开");
+                    if(route!=null) {
+                        ownedGroupName = "";
+                        ownedOwnerAddress = "";
+                        fail("P2P 链路已断开");
+                    }
                 }
                 else verify(generation);
             }
@@ -74,7 +83,7 @@ public final class P2pController {
         return true;
     }
     public void scan() {
-        if(connecting || !ready())return;
+        if(connecting || clientGroupRemoval != null || P2pGroupOwnership.hotspotInUse() || !ready())return;
         if(!wifiDirectDeclared() && !wifiDirectWarningShown) {
             wifiDirectWarningShown=true;
             listener.log("此系统未声明 Wi-Fi Direct 支持（鸿蒙/卓易通常见），WLAN 直连可能不可用");
@@ -120,7 +129,7 @@ public final class P2pController {
     }
 
     public boolean connect(Target wanted, boolean automatic, boolean relaxedOwner) {
-        if(!ready() || connecting)return false;
+        if(!ready() || connecting || P2pGroupOwnership.hotspotInUse())return false;
         if(route!=null && route.target().equals(wanted))return true;
         int gen=++generation;
         target=wanted;
@@ -128,32 +137,65 @@ public final class P2pController {
         invalidate();
         connecting=true;
         awaitingGroup=false;
+        if (clientGroupRemoval != null) {
+            updateStatus("正在等待旧 WLAN 直连组断开…");
+            clientGroupRemoval.waiters.add(cleared -> {
+                if (!current(gen)) return;
+                if (cleared) connectAfterGroupRemoval(gen, automatic);
+                else fail("未能确认旧 WLAN 直连组已断开，请在系统设置检查后重试");
+            });
+        } else {
+            connectAfterGroupRemoval(gen, automatic);
+        }
+        return true;
+    }
+
+    private void connectAfterGroupRemoval(int gen, boolean automatic) {
+        if (!ready() || P2pGroupOwnership.hotspotInUse()) {
+            fail("WLAN 直连暂不可用，请稍后重试");
+            return;
+        }
         updateStatus(automatic?"正在尝试重连上次的仪表…":"正在查找所选仪表…");
         manager.requestGroupInfo(channel,group->{
             if(!current(gen))return;
             if(group==null) {
+                ownedGroupName = "";
+                ownedOwnerAddress = "";
                 findTarget(gen, SystemClock.elapsedRealtime()+10000, true);
             } else if(matchesGroup(group)) {
+                rememberClientGroup(group);
                 awaitingGroup=true;
                 verify(gen);
-            } else if(automatic) {
-                fail("已有其他 P2P 连接，请手动扫描并选择仪表");
+            } else if(automatic || !matchesOwnedGroup(group)) {
+                fail("已有其他 WLAN 直连组，请先在系统设置断开后重试");
             } else {
-                manager.removeGroup(channel,action("清理旧组",()->findTarget(
-                        gen, SystemClock.elapsedRealtime()+10000, true),gen));
+                ClientGroupRemoval removal = new ClientGroupRemoval(channel);
+                clientGroupRemoval = removal;
+                removal.waiters.add(cleared -> {
+                    if (!current(gen)) return;
+                    if (cleared) findTarget(gen, SystemClock.elapsedRealtime() + 10_000, true);
+                    else fail("未能确认旧 WLAN 直连组已断开，请在系统设置检查后重试");
+                });
+                removal.start();
             }
         });
         main.postDelayed(()->{
             if(!current(gen) || !connecting)return;
+            beginClientGroupRemoval();
             fail("P2P 连接超时，请检查仪表投屏模式后重试");
-            if(ready())manager.cancelConnect(channel,null);
         },35000);
-        return true;
+    }
+
+    private boolean matchesOwnedGroup(WifiP2pGroup group) {
+        String ownerAddress = group.getOwner() == null ? "" : group.getOwner().deviceAddress;
+        return P2pGroupOwnership.matchesClient(
+                ownedGroupName, ownedOwnerAddress, group.isGroupOwner(), group.getNetworkName(), ownerAddress
+        );
     }
 
     /** Adopts an already-formed Wi-Fi Direct group (e.g. formed in system settings or a previous round). */
     public boolean adoptActiveGroup(String fallbackName, String expectedAddress) {
-        if(!ready() || connecting)return false;
+        if(!ready() || connecting || clientGroupRemoval != null || P2pGroupOwnership.hotspotInUse())return false;
         int gen=++generation;
         relaxedOwnerMatch=true;
         invalidate();
@@ -167,7 +209,8 @@ public final class P2pController {
                 return;
             }
             WifiP2pDevice owner=group.getOwner();
-            if(!usableAddress(expectedAddress) || !usableAddress(owner.deviceAddress)) {
+            if(!P2pGroupOwnership.usableAddress(expectedAddress)
+                    || !P2pGroupOwnership.usableAddress(owner.deviceAddress)) {
                 fail("当前 WLAN 直连组主没有可确认的地址，请手动扫描选择仪表");
                 return;
             }
@@ -180,6 +223,7 @@ public final class P2pController {
             String mac=(owner.deviceAddress!=null && owner.deviceAddress.matches("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"))
                     ? owner.deviceAddress : "02:00:00:00:00:00";
             target=new Target(devName,mac);
+            rememberClientGroup(group);
             verify(gen);
         });
         return true;
@@ -199,13 +243,8 @@ public final class P2pController {
             String name=(owner.deviceName!=null && !owner.deviceName.isBlank()) ? owner.deviceName
                     : (group.getNetworkName()!=null && !group.getNetworkName().isBlank() ? group.getNetworkName() : "未知仪表");
             String mac=(owner.deviceAddress!=null && !owner.deviceAddress.isBlank()) ? owner.deviceAddress : "";
-            listener.onGroup(usableAddress(mac) ? new GroupInfo(name,mac) : null);
+            listener.onGroup(P2pGroupOwnership.usableAddress(mac) ? new GroupInfo(name,mac) : null);
         });
-    }
-
-    private static boolean usableAddress(String address) {
-        return address != null && address.matches("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
-                && !address.equalsIgnoreCase("02:00:00:00:00:00");
     }
 
     private void findTarget(int gen, long deadline, boolean startDiscovery) {
@@ -237,11 +276,16 @@ public final class P2pController {
     }
 
     private void startConnect(int gen, String address) {
+        if (P2pGroupOwnership.hotspotInUse()) {
+            fail("手机正在准备或使用 WLAN 直连热点");
+            return;
+        }
         WifiP2pConfig config=new WifiP2pConfig();
         config.deviceAddress=address;
         config.wps.setup=WpsInfo.PBC;
         config.groupOwnerIntent=0;
         updateStatus("正在连接 "+target.name()+"，请留意系统提示");
+        submittedPeerAddress = address;
         manager.connect(channel,config,action("连接请求",()->{
             awaitingGroup=true;
             verify(gen);
@@ -266,6 +310,7 @@ public final class P2pController {
         target=null;
         connecting=false;
         awaitingGroup=false;
+        submittedPeerAddress="";
         invalidate();
         updateStatus(message);
         if (!userDisconnect) listener.connectionFailed(message);
@@ -292,6 +337,7 @@ public final class P2pController {
                     fail("P2P 组主身份与所选仪表不符，连接未通过核对；请断开后手动扫描并选择仪表");
                     return;
                 }
+                rememberClientGroup(group);
                 try {
                     if(!(info.groupOwnerAddress instanceof Inet4Address))throw new IllegalStateException("未获得仪表 IPv4");
                     Inet4Address gateway=(Inet4Address)info.groupOwnerAddress;
@@ -317,6 +363,15 @@ public final class P2pController {
                 }
             });
         });
+    }
+
+    private void rememberClientGroup(WifiP2pGroup group) {
+        String groupName = group.getNetworkName();
+        String ownerAddress = group.getOwner().deviceAddress;
+        if (groupName == null || groupName.isBlank() || !P2pGroupOwnership.usableAddress(ownerAddress)) return;
+        ownedGroupName = groupName;
+        ownedOwnerAddress = ownerAddress;
+        submittedPeerAddress = "";
     }
     private static Inet4Address findLocalIpv4(String iface, Inet4Address gateway) throws SocketException {
         Inet4Address fallback = null;
@@ -371,21 +426,153 @@ public final class P2pController {
     }
     private void invalidate(){verification++;route=null;listener.route(null);}
     public void disconnect() {
+        beginClientGroupRemoval();
         userDisconnect = true;
         try {
             fail("已断开 P2P");
         } finally {
             userDisconnect = false;
         }
-        if(ready()){
-            manager.cancelConnect(channel,null);
-            manager.requestGroupInfo(channel,group->{
-                if(target==null && group!=null)manager.removeGroup(channel,null);
-            });
+    }
+
+    private void beginClientGroupRemoval() {
+        if (clientGroupRemoval != null || (ownedGroupName.isBlank() && submittedPeerAddress.isBlank())
+                || P2pGroupOwnership.hotspotInUse() || !ready()) return;
+        clientGroupRemoval = new ClientGroupRemoval(channel);
+        clientGroupRemoval.start();
+    }
+
+    void afterClientGroupRemoval(Consumer<Boolean> callback) {
+        if (clientGroupRemoval != null) {
+            clientGroupRemoval.waiters.add(callback);
+        } else {
+            callback.accept(ownedGroupName.isBlank());
+        }
+    }
+
+    private final class ClientGroupRemoval {
+        private final WifiP2pManager.Channel removalChannel;
+        private String groupName = ownedGroupName;
+        private String ownerAddress = ownedOwnerAddress;
+        private final String pendingPeerAddress = submittedPeerAddress;
+        private final List<Consumer<Boolean>> waiters = new ArrayList<>();
+        private final Runnable poll = this::query;
+        private final Runnable timeout = () -> finish(false, false);
+        private boolean removalAccepted;
+        private long cancelObservationEnds;
+
+        ClientGroupRemoval(WifiP2pManager.Channel removalChannel) {
+            this.removalChannel = removalChannel;
+        }
+
+        void start() {
+            main.postDelayed(timeout, 5_000);
+            query();
+        }
+
+        private void query() {
+            if (clientGroupRemoval != this) return;
+            try {
+                manager.requestGroupInfo(removalChannel, this::onGroup);
+            } catch (RuntimeException error) {
+                finish(false, false);
+            }
+        }
+
+        private void onGroup(WifiP2pGroup group) {
+            if (clientGroupRemoval != this) return;
+            if (group == null) {
+                boolean cancelSettled = cancelObservationEnds > 0
+                        && SystemClock.elapsedRealtime() >= cancelObservationEnds;
+                if (!groupName.isBlank() || pendingPeerAddress.isBlank() || cancelSettled) {
+                    finish(true, true);
+                } else if (cancelObservationEnds == 0) {
+                    cancelPendingClient();
+                } else {
+                    main.postDelayed(poll, 200);
+                }
+                return;
+            }
+            String groupOwner = group.getOwner() == null ? "" : group.getOwner().deviceAddress;
+            if (groupName.isBlank() && P2pGroupOwnership.matchesClient(
+                    group.getNetworkName(), pendingPeerAddress,
+                    group.isGroupOwner(), group.getNetworkName(), groupOwner
+            )) {
+                groupName = group.getNetworkName();
+                ownerAddress = groupOwner;
+                rememberClientGroup(group);
+            }
+            if (!P2pGroupOwnership.matchesClient(
+                    groupName, ownerAddress, group.isGroupOwner(), group.getNetworkName(), groupOwner
+            )) {
+                finish(false, true);
+                return;
+            }
+            if (removalAccepted) {
+                main.postDelayed(poll, 200);
+                return;
+            }
+            try {
+                manager.removeGroup(removalChannel, new WifiP2pManager.ActionListener() {
+                    @Override public void onSuccess() {
+                        if (clientGroupRemoval != ClientGroupRemoval.this) return;
+                        removalAccepted = true;
+                        main.postDelayed(poll, 200);
+                    }
+                    @Override public void onFailure(int reason) {
+                        if (clientGroupRemoval == ClientGroupRemoval.this) main.postDelayed(poll, 200);
+                    }
+                });
+            } catch (RuntimeException error) {
+                finish(false, false);
+            }
+        }
+
+        private void cancelPendingClient() {
+            cancelObservationEnds = Long.MAX_VALUE;
+            try {
+                manager.cancelConnect(removalChannel, new WifiP2pManager.ActionListener() {
+                    @Override public void onSuccess() {
+                        if (clientGroupRemoval != ClientGroupRemoval.this) return;
+                        cancelObservationEnds = SystemClock.elapsedRealtime() + 1_500;
+                        main.postDelayed(poll, 200);
+                    }
+                    @Override public void onFailure(int reason) {
+                        if (clientGroupRemoval == ClientGroupRemoval.this) main.postDelayed(poll, 200);
+                    }
+                });
+            } catch (RuntimeException error) {
+                finish(false, false);
+            }
+        }
+
+        private void finish(boolean cleared, boolean forgetGroup) {
+            if (clientGroupRemoval != this) return;
+            clientGroupRemoval = null;
+            main.removeCallbacks(timeout);
+            main.removeCallbacks(poll);
+            if (forgetGroup) {
+                ownedGroupName = "";
+                ownedOwnerAddress = "";
+            }
+            if (closed) {
+                closeChannel();
+                return;
+            }
+            if (!cleared) listener.log("未能确认旧 WLAN 直连组已断开");
+            for (Consumer<Boolean> waiter : waiters) waiter.accept(cleared);
+        }
+    }
+
+    private void closeChannel() {
+        main.removeCallbacksAndMessages(null);
+        if (channel != null) {
+            if (Build.VERSION.SDK_INT >= 27) channel.close();
+            channel = null;
         }
     }
     public void close() {
-        generation++;closed=true;main.removeCallbacksAndMessages(null);invalidate();context.unregisterReceiver(receiver);
-        if(channel!=null) {if(Build.VERSION.SDK_INT>=27)channel.close();channel=null;}
+        generation++;closed=true;invalidate();context.unregisterReceiver(receiver);
+        if (clientGroupRemoval == null) closeChannel();
     }
 }

@@ -28,6 +28,7 @@ import java.util.concurrent.Executors
 
 internal enum class CarLifeFallbackStage {
     NONE,
+    WAIT_INSTRUMENT,
     WAIT_INITIAL,
     NEED_SETTINGS,
     WAIT_RETURN,
@@ -65,6 +66,8 @@ internal data class ProjectionState(
     val qrLinkMode: EasyConnQrParser.LinkMode = EasyConnQrParser.LinkMode.WIFI_DIRECT,
     val qrNeedsPeerScan: Boolean = false,
     val blePermissionRequestId: Int = 0,
+    val phoneHotspotStartRequestId: Int = 0,
+    val awaitingInstrumentChoice: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
@@ -81,10 +84,7 @@ class ProjectionService : Service() {
         val mask: String,
     )
 
-    private data class CarLifeRequest(
-        val withInstrument: Boolean,
-        val canReconnect: Boolean,
-    )
+    private class CarLifeRequest
 
     internal inner class LocalBinder : Binder() {
         val service get() = this@ProjectionService
@@ -110,6 +110,7 @@ class ProjectionService : Service() {
     private var hotspotProbeCandidates: LinkedHashMap<String, HotspotCandidate> = LinkedHashMap()
     private var bleProvisioningQrKey: String = ""
     private var bleProvisioningGeneration: Int = 0
+    private var phoneHotspotStartSeq: Int = 0
     private var bleProvisioningRequest: CarLifeRequest? = null
     private var bleHandedOffToP2p: Boolean = false
     private var bleFallbackQrKey: String = ""
@@ -121,6 +122,9 @@ class ProjectionService : Service() {
     private var carLifeFallbackStage = CarLifeFallbackStage.NONE
     private var carLifeFallbackToken = 0
     private var carLifeRequest: CarLifeRequest? = null
+    private val instrumentChoiceTimeout = Runnable {
+        mutableState.update { it.copy(awaitingInstrumentChoice = false) }
+    }
     private var route: P2pController.Route? = null
     private var routeQrKey: String = ""
     private var routeTransport: String = ""
@@ -266,6 +270,16 @@ class ProjectionService : Service() {
         cancelHotspotProbe()
         phoneHotspot?.close()
         phoneHotspot = null
+        mutableState.update { it.copy(phoneHotspotStartRequestId = 0) }
+    }
+
+    internal fun startPendingPhoneHotspot(requestId: Int) {
+        if (requestId <= 0 || state.value.phoneHotspotStartRequestId != requestId) return
+        val controller = phoneHotspot ?: return
+        mutableState.update {
+            it.copy(phoneHotspotStartRequestId = 0, connection = "正在创建手机热点…")
+        }
+        controller.startFromForeground()
     }
 
     private fun hotspotProbeSessionCurrent(
@@ -506,17 +520,21 @@ class ProjectionService : Service() {
         startBleProvisioning(request.owner)
     }
 
-    private fun cancelBleProvisioningForQrChange() {
+    private fun cancelInstrumentConnectionForQrChange() {
         val hotspotRoute = routeTransport == "hotspot"
-        val active = bleProvisioner != null || bleProvisioningQrKey.isNotBlank() ||
+        val bleActive = bleProvisioner != null || bleProvisioningQrKey.isNotBlank() ||
                 phoneHotspot != null || hotspotRoute
+        val oldPendingTransport = pendingTransport
+        clearInstrumentChoiceWait()
         clearBleFallback()
         cancelBlePermissionRequest()
-        if (!active) return
-        closeBleProvisioning()
+        if (!bleActive && oldPendingTransport.isBlank()) return
+        if (bleActive) closeBleProvisioning()
         clearPendingConnection()
-        if (hotspotRoute) onRouteChanged(null, "hotspot") else p2p.disconnect()
-        val message = "二维码已更换，已取消旧仪表的蓝牙配网"
+        if (hotspotRoute) onRouteChanged(null, "hotspot")
+        if (oldPendingTransport == "p2p" || (bleActive && !hotspotRoute)) p2p.disconnect()
+        if (oldPendingTransport == "ap") wifiAp.disconnect()
+        val message = "二维码已更换，已取消旧仪表的连接操作"
         record(message)
         mutableState.update {
             it.copy(connecting = false, connection = message, output = message)
@@ -638,6 +656,7 @@ class ProjectionService : Service() {
             current.qrIdentityKey,
             routeQrKey,
         )
+        if (canAutoOutput) clearInstrumentChoiceWait()
         if (canAutoOutput && (autoOutput || wasOutputting)) {
             startOutput(false)
         } else if (!canAutoOutput && (autoOutput || wasOutputting)) {
@@ -754,7 +773,7 @@ class ProjectionService : Service() {
             cleanSsid, cleanMac, cleanModel, cleanSn, cleanBleAddress, cleanPeer,
         )
         if (previous.qrIdentityKey != cleanIdentityKey) {
-            cancelBleProvisioningForQrChange()
+            cancelInstrumentConnectionForQrChange()
         }
         mutableState.update {
             it.copy(
@@ -844,7 +863,7 @@ class ProjectionService : Service() {
             buildQrIdentityKey(cleanSsid, cleanMac, cleanModel, "", "", cleanPeer)
         }
         if (previous.qrIdentityKey != cleanIdentityKey) {
-            cancelBleProvisioningForQrChange()
+            cancelInstrumentConnectionForQrChange()
         }
         mutableState.update {
             it.copy(
@@ -946,7 +965,7 @@ class ProjectionService : Service() {
     internal fun requiresBleProvisioning(): Boolean {
         val current = state.value
         if (!current.qrNeedsPeerScan || current.qrBleAddress.isBlank()) return false
-        if (route != null) return false
+        if (current.connected && routeMatchesCurrentQr()) return false
         return savedEasyConnTarget(current) == null
     }
 
@@ -977,6 +996,7 @@ class ProjectionService : Service() {
 
         closeBleProvisioning()
         clearBleFallback()
+        if (route != null) onRouteChanged(null)
         val qrKey = current.qrIdentityKey
         val generation = ++bleProvisioningGeneration
         bleHandedOffToP2p = false
@@ -1067,7 +1087,6 @@ class ProjectionService : Service() {
                             override fun log(message: String) {
                                 if (generation == bleProvisioningGeneration &&
                                     state.value.qrIdentityKey == qrKey &&
-                                    bleProvisioner === provisioner &&
                                     phoneHotspot === controller
                                 ) {
                                     record(message)
@@ -1087,6 +1106,7 @@ class ProjectionService : Service() {
                                     credentials.ssid(),
                                     credentials.password(),
                                     credentials.auth(),
+                                    credentials.bleIp(),
                                 )
                                 mutableState.update {
                                     it.copy(
@@ -1115,10 +1135,37 @@ class ProjectionService : Service() {
                                     it.copy(connecting = false, connection = message, output = message)
                                 }
                             }
+
+                            override fun onLocalHotspotRequiresForeground() {
+                                if (generation != bleProvisioningGeneration ||
+                                    state.value.qrIdentityKey != qrKey ||
+                                    bleProvisioner !== provisioner ||
+                                    phoneHotspot !== controller
+                                ) {
+                                    controller.close()
+                                    return
+                                }
+                                val nextId = ++phoneHotspotStartSeq
+                                mutableState.update {
+                                    it.copy(
+                                        connection = "请留在 CarWithin，正在改用系统本地热点…",
+                                        connecting = true,
+                                        phoneHotspotStartRequestId = nextId,
+                                    )
+                                }
+                            }
                         },
+                        true,
                     )
                     phoneHotspot = controller
-                    controller.start()
+                    val nextId = ++phoneHotspotStartSeq
+                    mutableState.update {
+                        it.copy(
+                            connection = "请留在 CarWithin，正在准备创建手机热点…",
+                            connecting = true,
+                            phoneHotspotStartRequestId = nextId,
+                        )
+                    }
                 }
 
                 override fun onCarNetInfo(info: BleProtocolCodec.CarNetInfo) {
@@ -1196,9 +1243,22 @@ class ProjectionService : Service() {
                     clearBleFallback()
                     record("蓝牙配网失败：$message")
                     mutableState.update {
-                        it.copy(connecting = false, connection = message, output = message)
+                        it.copy(
+                            connecting = false,
+                            connection = message,
+                            output = message,
+                            awaitingInstrumentChoice = it.qrNeedsPeerScan &&
+                                carLifeFallbackStage == CarLifeFallbackStage.WAIT_INSTRUMENT,
+                        )
                     }
                     if (state.value.qrNeedsPeerScan) {
+                        if (state.value.awaitingInstrumentChoice) {
+                            mutableState.update {
+                                it.copy(source = "请在「当前输出」选择仪表。30 秒后将启动本机 CarLife")
+                            }
+                            main.removeCallbacks(instrumentChoiceTimeout)
+                            main.postDelayed(instrumentChoiceTimeout, INSTRUMENT_CHOICE_WAIT_MS)
+                        }
                         record("已改为扫描 WLAN 直连设备，可在列表中手动选择仪表")
                         p2p.scan()
                     }
@@ -1207,7 +1267,20 @@ class ProjectionService : Service() {
         val created = BleNetProvisioner(this, address, provisionerListener)
         provisioner = created
         bleProvisioner = created
-        created.start()
+        p2p.afterClientGroupRemoval { cleared ->
+            if (generation != bleProvisioningGeneration ||
+                state.value.qrIdentityKey != qrKey ||
+                bleProvisioner !== created
+            ) return@afterClientGroupRemoval
+            if (cleared) {
+                created.start()
+            } else {
+                closeBleProvisioning()
+                val message = "未能确认旧 WLAN 直连组已断开，请在系统设置检查后重试"
+                record(message)
+                mutableState.update { it.copy(connecting = false, connection = message, output = message) }
+            }
+        }
     }
 
     internal fun adoptCurrentWifi() {
@@ -1217,11 +1290,11 @@ class ProjectionService : Service() {
     }
 
     internal fun disconnect() {
-        clearPendingConnection()
+        clearInstrumentChoiceWait()
         closeBleProvisioning()
         clearBleFallback()
         cancelBlePermissionRequest()
-        if (routeTransport == "hotspot") onRouteChanged(null, "hotspot")
+        onRouteChanged(null)
         p2p.disconnect()
         wifiAp.disconnect()
     }
@@ -1295,6 +1368,7 @@ class ProjectionService : Service() {
 
     internal fun claimCarLifeSettingsRequest(): Boolean {
         if (carLifeFallbackStage != CarLifeFallbackStage.NEED_SETTINGS) return false
+        if (waitingForBleInstrument()) return false
         carLifeFallbackToken++
         carLifeFallbackStage = CarLifeFallbackStage.WAIT_RETURN
         mutableState.update { it.copy(carLifeFallbackStage = CarLifeFallbackStage.WAIT_RETURN) }
@@ -1303,13 +1377,13 @@ class ProjectionService : Service() {
 
     internal fun beginCarLifeRetry(): Boolean {
         if (carLifeFallbackStage != CarLifeFallbackStage.WAIT_RETURN) return false
-        val request = carLifeRequest ?: return false
+        if (carLifeRequest == null || waitingForBleInstrument()) return false
         source?.let { previous ->
             source = null
             previous.close()
         }
         record("已从 CarWith 设置返回，重新给 CarLife 手机端 60 秒启动时间")
-        startCarLifeAttempt(request, CarLifeFallbackStage.WAIT_RETRY, prepareOutput = false)
+        startCarLifeAttempt(CarLifeFallbackStage.WAIT_RETRY)
         return true
     }
 
@@ -1319,8 +1393,8 @@ class ProjectionService : Service() {
         mutableState.update { it.copy(carLifeFallbackStage = CarLifeFallbackStage.GAVE_UP) }
     }
 
-    internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
-        if (source != null || carLifeRequest != null) return
+    internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false): Boolean {
+        if (source != null || carLifeRequest != null) return false
         if (state.value.testPattern) stopOutput()
         keepRunning()
         val hostHint = carLifeHostHint()
@@ -1329,17 +1403,52 @@ class ProjectionService : Service() {
         } else {
             record("已检测到本机车联组件：" + installedCarLifeHosts().joinToString())
         }
-        val request = CarLifeRequest(withInstrument, canReconnect)
-        carLifeRequest = request
-        autoOutput = request.withInstrument
-        startCarLifeAttempt(request, CarLifeFallbackStage.WAIT_INITIAL, prepareOutput = true)
+        carLifeRequest = CarLifeRequest()
+        autoOutput = withInstrument
+        val current = state.value
+        val mayNeedPhoneHotspot = current.model.isEasyConn && current.qrNeedsPeerScan &&
+            current.qrBleAddress.isNotBlank() && (!current.connected || !routeMatchesCurrentQr())
+        val instrumentPending = waitingForBleInstrument()
+        val waitForInstrument = instrumentPending || (withInstrument && mayNeedPhoneHotspot)
+        if (waitForInstrument) {
+            carLifeFallbackStage = CarLifeFallbackStage.WAIT_INSTRUMENT
+            val message = "先连接仪表，请留在 CarWithin，配网结束后会启动本机 CarLife"
+            mutableState.update {
+                it.copy(carLifeRunning = true, carLifeFallbackStage = carLifeFallbackStage, source = message)
+            }
+            record(message)
+        } else {
+            startCarLifeAttempt(CarLifeFallbackStage.WAIT_INITIAL)
+        }
+        if (withInstrument && !instrumentPending) {
+            if (mayNeedPhoneHotspot && route != null) disconnect()
+            prepareInstrument(canReconnect)
+        }
+        return !waitForInstrument
     }
 
-    private fun startCarLifeAttempt(
-        request: CarLifeRequest,
-        stage: CarLifeFallbackStage,
-        prepareOutput: Boolean,
-    ) {
+    private fun waitingForBleInstrument(): Boolean {
+        val current = state.value
+        return current.model.isEasyConn && current.qrNeedsPeerScan &&
+            (current.connecting || current.blePermissionRequestId != 0 ||
+                current.awaitingInstrumentChoice ||
+                (bleProvisioningQrKey.isNotBlank() && bleProvisioningQrKey == current.qrIdentityKey))
+    }
+
+    private fun clearInstrumentChoiceWait() {
+        main.removeCallbacks(instrumentChoiceTimeout)
+        mutableState.update { it.copy(awaitingInstrumentChoice = false) }
+    }
+
+    internal fun beginCarLifeAfterInstrument(): Boolean {
+        if (carLifeFallbackStage != CarLifeFallbackStage.WAIT_INSTRUMENT ||
+            carLifeRequest == null || waitingForBleInstrument()
+        ) return false
+        startCarLifeAttempt(CarLifeFallbackStage.WAIT_INITIAL)
+        return true
+    }
+
+    private fun startCarLifeAttempt(stage: CarLifeFallbackStage) {
         val current = state.value
         val reqW = if (current.model.isEasyConn) current.canvasPreset.width else current.model.requestWidth
         val reqH = if (current.model.isEasyConn) current.canvasPreset.height else current.model.requestHeight
@@ -1371,7 +1480,6 @@ class ProjectionService : Service() {
             if (source === session) session.link.connect(60_000) else session.close()
         }
         bindCarLifeToInstrumentOutput(session)
-        if (prepareOutput && request.withInstrument) prepareInstrument(request.canReconnect)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
                 receiver.execute { session.link.requestKeyframe() }
@@ -1543,14 +1651,17 @@ class ProjectionService : Service() {
     }
 
     private fun clearCarLifeOwnedProvisioning(request: CarLifeRequest?) {
-        if (bleFallbackRequest != null && bleFallbackRequest === request) {
-            clearBleFallback()
-        }
-        if (bleProvisioningRequest != null && bleProvisioningRequest === request) {
-            closeBleProvisioning()
+        clearInstrumentChoiceWait()
+        if (request == null) return
+        val hadBleFallback = bleFallbackRequest === request
+        val hadBleProvisioning = bleProvisioningRequest === request
+        if (hadBleFallback) clearBleFallback()
+        if (hadBleProvisioning) closeBleProvisioning()
+        cancelBlePermissionRequest(request)
+        if (hadBleFallback || hadBleProvisioning) {
+            clearPendingConnection()
             p2p.disconnect()
         }
-        cancelBlePermissionRequest(request)
     }
 
     private fun finishSource(session: CarLifeSession, message: String) {
@@ -1894,6 +2005,7 @@ class ProjectionService : Service() {
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
         private const val CAR_LIFE_CONNECT_WAIT_MS = 8_000L
+        private const val INSTRUMENT_CHOICE_WAIT_MS = 30_000L
 
         internal fun scaleTitle(scale: StreamProfile.Scale) = when (scale) {
             StreamProfile.Scale.STRETCH -> "拉伸铺满（无黑边）"

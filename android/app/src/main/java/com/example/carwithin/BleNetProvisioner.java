@@ -558,6 +558,10 @@ public final class BleNetProvisioner {
     }
 
     public void providePhoneHotspot(String ssid, String password, String auth) {
+        providePhoneHotspot(ssid, password, auth, "");
+    }
+
+    public void providePhoneHotspot(String ssid, String password, String auth, String ip) {
         if (finished) return;
         if (!phoneHotspotRequested) {
             log("忽略手机热点参数：仪表没有请求该模式");
@@ -570,15 +574,17 @@ public final class BleNetProvisioner {
         }
         String cleanSsid = ssid == null ? "" : ssid.trim();
         String cleanPassword = password == null ? "" : password;
+        String cleanIp = ip == null ? "" : ip.trim();
         if (cleanSsid.isBlank() || cleanPassword.isBlank()) {
             fail("手机热点名称或密码为空，无法连接仪表");
             return;
         }
         phoneHotspotProvided = true;
-        log("发送 0x52 手机热点参数：SSID=" + cleanSsid);
+        log("发送 0x52 手机热点参数：SSID=" + cleanSsid
+                + (cleanIp.isBlank() ? "" : "，IP=" + cleanIp));
         if (!enqueueFrame(
                 BleProtocolCodec.COMMAND_PHONE_AP_INFO,
-                BleProtocolCodec.phoneApInfoPayload(cleanSsid, cleanPassword, auth, "", "")
+                BleProtocolCodec.phoneApInfoPayload(cleanSsid, cleanPassword, auth, "", cleanIp)
         )) {
             fail("无法发送 0x52 手机热点参数");
         }
