@@ -6,12 +6,20 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
 
 /** EasyConn BLE-Net framing used by the bike's official EasyRide app. */
 public final class BleProtocolCodec {
+    static final int COMMAND_SYNC_TIME = 0x01;
+    static final int COMMAND_QUERY_TIME = 0x55;
     public static final int COMMAND_CLIENT_INFO = 0x30;
     public static final int COMMAND_BUILD_NET = 0x50;
     public static final int COMMAND_PHONE_AP_INFO = 0x52;
@@ -67,6 +75,17 @@ public final class BleProtocolCodec {
         object.addProperty("phoneType", 0);
         object.addProperty("phoneID", phoneId == null ? "" : phoneId);
         return object.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    static byte[] syncTimePayload(long now, TimeZone zone) {
+        return ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN)
+                .putLong(now + zone.getRawOffset()).array();
+    }
+
+    static byte[] queryTimePayload(long now, TimeZone zone, Locale locale) {
+        SimpleDateFormat formatter = new SimpleDateFormat("dd.MM.yyyy HH:mm:ss:zzz", locale);
+        formatter.setTimeZone(zone);
+        return formatter.format(new Date(now)).getBytes(StandardCharsets.UTF_8);
     }
 
     public static byte[] phoneApInfoPayload(

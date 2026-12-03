@@ -23,6 +23,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
 import java.util.UUID;
 
 /**
@@ -64,13 +66,16 @@ public final class BleNetProvisioner {
     private static final long NOTIFICATION_TIMEOUT_MS = 15_000L;
     private static final long RESPONSE_TIMEOUT_MS = 12_000L;
     private static final long SETUP_WRITE_FALLBACK_MS = 3_000L;
+    private static final long CLOCK_HANDOFF_MS = 1_800L;
+    private static final long CLOCK_WRITE_GRACE_MS = 400L;
 
     private final Context context;
     private final String mac;
     private final Listener listener;
+    private final boolean syncInstrumentClock;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final BleProtocolCodec.Parser parser = new BleProtocolCodec.Parser();
-    private final ArrayDeque<byte[]> writeQueue = new ArrayDeque<>();
+    private final ArrayDeque<QueuedWrite> writeQueue = new ArrayDeque<>();
 
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic notifyCharacteristic;
@@ -80,6 +85,7 @@ public final class BleNetProvisioner {
     private int writeGeneration;
     private int writeBusyRetries;
     private boolean writeInFlight;
+    private QueuedWrite activeWrite;
     private boolean gattCallbacksUnreliable;
     private boolean descriptorWriteStarted;
     private int descriptorWriteAttempts;
@@ -96,6 +102,8 @@ public final class BleNetProvisioner {
     private boolean started;
     private boolean ready;
     private boolean finished;
+    private boolean textClockRequested;
+    private Runnable networkHandoff;
 
     private final Runnable totalTimeout = () -> fail("蓝牙配网超时，请确认仪表通电并靠近手机后重试");
     private final Runnable serviceTimeout = () -> fail("蓝牙服务发现超时，请确认仪表蓝牙已开启");
@@ -124,10 +132,11 @@ public final class BleNetProvisioner {
         sendBuildNetRequest();
     };
 
-    public BleNetProvisioner(Context context, String mac, Listener listener) {
+    public BleNetProvisioner(Context context, String mac, Listener listener, boolean syncInstrumentClock) {
         this.context = context.getApplicationContext();
         this.mac = mac == null ? "" : mac.trim().toLowerCase(java.util.Locale.ROOT);
         this.listener = listener;
+        this.syncInstrumentClock = syncInstrumentClock;
     }
 
     public void start() {
@@ -178,6 +187,7 @@ public final class BleNetProvisioner {
 
     public void close() {
         finished = true;
+        networkHandoff = null;
         main.removeCallbacksAndMessages(null);
         writeQueue.clear();
         closeGatt();
@@ -431,6 +441,14 @@ public final class BleNetProvisioner {
     private void handleFrame(BleProtocolCodec.Frame frame) {
         if (finished) return;
         int command = frame.command();
+        if (command == BleProtocolCodec.COMMAND_QUERY_TIME) {
+            if (!textClockRequested) {
+                textClockRequested = true;
+                if (ready && syncInstrumentClock) sendInstrumentClock(command);
+            }
+            return;
+        }
+        if (ready || command == BleProtocolCodec.COMMAND_SYNC_TIME) return;
         if (command == BleProtocolCodec.COMMAND_CLIENT_INFO) {
             main.removeCallbacks(handshakeFallback);
             int support;
@@ -482,8 +500,19 @@ public final class BleNetProvisioner {
         }
     }
 
+    private void sendInstrumentClock(int command) {
+        boolean binary = command == BleProtocolCodec.COMMAND_SYNC_TIME;
+        long now = System.currentTimeMillis();
+        TimeZone zone = TimeZone.getDefault();
+        byte[] payload = binary ? BleProtocolCodec.syncTimePayload(now, zone)
+                : BleProtocolCodec.queryTimePayload(now, zone, Locale.getDefault());
+        if (enqueueFrame(command, payload)) {
+            log("已排队 BLE 仪表校时（" + (binary ? "0x01" : "0x55") + "）");
+        }
+    }
+
     private void sendBuildNetRequest() {
-        if (finished || buildRequestSent) return;
+        if (finished || ready || buildRequestSent) return;
         if (!notificationsEnabled || writeCharacteristic == null) return;
         buildRequestSent = true;
         phoneInfoSent = true;
@@ -548,13 +577,9 @@ public final class BleNetProvisioner {
             return;
         }
         if (ready) return;
-        ready = true;
-        finished = true;
-        main.removeCallbacksAndMessages(null);
         log("蓝牙配网成功：P2P " + deviceMac
                 + (device.ssid().isBlank() ? "" : " SSID=" + device.ssid()));
-        listener.onReady(device);
-        main.postDelayed(this::closeGatt, 1_200L);
+        finishAfterClockSync(() -> listener.onReady(device));
     }
 
     public void providePhoneHotspot(String ssid, String password, String auth) {
@@ -562,7 +587,7 @@ public final class BleNetProvisioner {
     }
 
     public void providePhoneHotspot(String ssid, String password, String auth, String ip) {
-        if (finished) return;
+        if (finished || ready) return;
         if (!phoneHotspotRequested) {
             log("忽略手机热点参数：仪表没有请求该模式");
             return;
@@ -590,12 +615,46 @@ public final class BleNetProvisioner {
         }
     }
 
-    public void completePhoneHotspot() {
+    public void completePhoneHotspot(Runnable onReady) {
         if (finished || ready) return;
+        log("手机热点 PXC 探测通过");
+        finishAfterClockSync(onReady);
+    }
+
+    private void finishAfterClockSync(Runnable onReady) {
         ready = true;
+        networkHandoff = onReady;
+        if (!syncInstrumentClock || gatt == null || writeCharacteristic == null) {
+            finishNetworkHandoff();
+            return;
+        }
+        main.removeCallbacks(totalTimeout);
+        main.removeCallbacks(responseTimeout);
+        main.removeCallbacks(handshakeFallback);
+        writeQueue.clear();
+        main.postDelayed(this::finishNetworkHandoff, CLOCK_HANDOFF_MS);
+        if (writeInFlight) {
+            int previousWrite = writeGeneration;
+            main.postDelayed(() -> {
+                if (finished || !writeInFlight || writeGeneration != previousWrite) return;
+                writeInFlight = false;
+                activeWrite = null;
+                ++writeGeneration;
+                pumpWrites();
+            }, CLOCK_WRITE_GRACE_MS);
+        }
+        sendInstrumentClock(BleProtocolCodec.COMMAND_SYNC_TIME);
+        if (textClockRequested) sendInstrumentClock(BleProtocolCodec.COMMAND_QUERY_TIME);
+    }
+
+    private void finishNetworkHandoff() {
+        Runnable onReady = networkHandoff;
+        if (finished || onReady == null) return;
+        networkHandoff = null;
         finished = true;
-        log("手机热点 PXC 探测通过，结束蓝牙配网");
         main.removeCallbacksAndMessages(null);
+        writeQueue.clear();
+        onReady.run();
         main.postDelayed(this::closeGatt, 1_200L);
     }
 
@@ -704,10 +763,12 @@ public final class BleNetProvisioner {
         } catch (IllegalArgumentException error) {
             return false;
         }
+        boolean clockSync = command == BleProtocolCodec.COMMAND_SYNC_TIME
+                || command == BleProtocolCodec.COMMAND_QUERY_TIME;
         int chunkSize = Math.max(20, Math.min(256, mtu) - 3);
         for (int offset = 0; offset < packet.length; offset += chunkSize) {
             int end = Math.min(packet.length, offset + chunkSize);
-            writeQueue.add(Arrays.copyOfRange(packet, offset, end));
+            writeQueue.add(new QueuedWrite(packet, Arrays.copyOfRange(packet, offset, end), clockSync));
         }
         pumpWrites();
         return true;
@@ -716,10 +777,11 @@ public final class BleNetProvisioner {
     @SuppressWarnings("deprecation")
     private void pumpWrites() {
         if (finished || writeInFlight || writeCharacteristic == null || gatt == null) return;
-        byte[] chunk = writeQueue.peek();
-        if (chunk == null) return;
+        QueuedWrite write = writeQueue.peek();
+        if (write == null) return;
 
         writeInFlight = true;
+        activeWrite = write;
         int generation = ++writeGeneration;
         int properties = writeCharacteristic.getProperties();
         boolean supportsWrite = (properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0;
@@ -731,7 +793,7 @@ public final class BleNetProvisioner {
         boolean accepted;
         try {
             writeCharacteristic.setWriteType(writeType);
-            writeCharacteristic.setValue(chunk);
+            writeCharacteristic.setValue(write.chunk());
             accepted = gatt.writeCharacteristic(writeCharacteristic);
         } catch (RuntimeException error) {
             log("蓝牙写入异常：" + safeMessage(error));
@@ -739,24 +801,27 @@ public final class BleNetProvisioner {
         }
         if (!accepted) {
             writeInFlight = false;
+            activeWrite = null;
             if (writeBusyRetries < 8) {
                 writeBusyRetries++;
                 main.postDelayed(this::pumpWrites, 80L);
                 return;
             }
-            fail("仪表蓝牙写入失败（系统拒绝写入）");
+            handleWriteFailure(write, "系统拒绝写入");
             return;
         }
         writeQueue.removeFirst();
         writeBusyRetries = 0;
         if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
             writeInFlight = false;
+            activeWrite = null;
             main.postDelayed(this::pumpWrites, 80L);
             return;
         }
         main.postDelayed(() -> {
             if (!finished && writeInFlight && writeGeneration == generation) {
                 writeInFlight = false;
+                activeWrite = null;
                 if (gattCallbacksUnreliable) {
                     log("未收到蓝牙写入回调，按已发送继续");
                 } else {
@@ -770,16 +835,38 @@ public final class BleNetProvisioner {
 
     private void handleCharacteristicWrite(int status) {
         if (finished || !writeInFlight) return;
+        QueuedWrite write = activeWrite;
+        activeWrite = null;
         writeInFlight = false;
         if (status != BluetoothGatt.GATT_SUCCESS) {
-            fail("仪表蓝牙写入失败（status=" + status + "）");
+            handleWriteFailure(write, "status=" + status);
             return;
         }
         pumpWrites();
     }
 
+    private void handleWriteFailure(QueuedWrite write, String reason) {
+        if (!ready) {
+            fail("仪表蓝牙写入失败（" + reason + "）");
+            return;
+        }
+        while (!writeQueue.isEmpty() && writeQueue.peek().packet() == write.packet()) {
+            writeQueue.removeFirst();
+        }
+        writeBusyRetries = 0;
+        if (write.clockSync()) log("BLE 仪表校时发送失败（" + reason + "），继续投屏");
+        pumpWrites();
+    }
+
+    private record QueuedWrite(byte[] packet, byte[] chunk, boolean clockSync) {}
+
     private void fail(String message) {
         if (finished) return;
+        if (networkHandoff != null) {
+            log("建网成功后 BLE 已退出，继续投屏（" + message + "）");
+            finishNetworkHandoff();
+            return;
+        }
         finished = true;
         main.removeCallbacksAndMessages(null);
         writeQueue.clear();

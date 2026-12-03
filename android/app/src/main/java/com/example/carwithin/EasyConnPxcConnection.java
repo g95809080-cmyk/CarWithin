@@ -436,6 +436,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
                     }
                     case 0x10450: {
                         sendControl(s, cmd + 1, timeReply());
+                        listener.log("已回复 PXC 仪表时间查询（0x10450 → 0x10451）");
                         break;
                     }
                     case 0x0:

@@ -404,7 +404,6 @@ class ProjectionService : Service() {
                 }.onFailure {
                     record("无法确认手机热点范围：${it.message}")
                 }.getOrNull() ?: return@post
-                beginConnection(true, "hotspot")
                 mutableState.update {
                     it.copy(
                         connection = "仪表已加入手机热点，正在建立投屏…",
@@ -416,11 +415,18 @@ class ProjectionService : Service() {
                         "（本机 ${confirmed.local().hostAddress}，子网 ${selected.carIp}/${selected.mask}）"
                 )
                 cancelHotspotProbe()
-                provisioner.completePhoneHotspot()
-                bleProvisioner = null
-                bleProvisioningQrKey = ""
-                bleProvisioningRequest = null
-                onRouteChanged(confirmed, "hotspot")
+                provisioner.completePhoneHotspot {
+                    if (generation != bleProvisioningGeneration ||
+                        state.value.qrIdentityKey != qrKey ||
+                        phoneHotspot !== hotspot ||
+                        bleProvisioner !== provisioner
+                    ) return@completePhoneHotspot
+                    beginConnection(true, "hotspot")
+                    bleProvisioner = null
+                    bleProvisioningQrKey = ""
+                    bleProvisioningRequest = null
+                    onRouteChanged(confirmed, "hotspot")
+                }
             }
         }
     }
@@ -1264,7 +1270,9 @@ class ProjectionService : Service() {
                     }
                 }
             }
-        val created = BleNetProvisioner(this, address, provisionerListener)
+        val created = BleNetProvisioner(
+            this, address, provisionerListener, current.model == InstrumentModel.DAYANG_VRX150,
+        )
         provisioner = created
         bleProvisioner = created
         p2p.afterClientGroupRemoval { cleared ->

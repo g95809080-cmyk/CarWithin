@@ -4,12 +4,35 @@ import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class BleProtocolCodecTest {
+    @Test
+    public void encodesBinaryDashboardTimeAsLocalMillisecondsInLittleEndian() {
+        byte[] payload = BleProtocolCodec.syncTimePayload(0, TimeZone.getTimeZone("GMT+08:00"));
+
+        assertArrayEquals(new byte[]{0x00, 0x74, (byte) 0xB7, 0x01, 0, 0, 0, 0}, payload);
+        byte[] packet = BleProtocolCodec.frame(BleProtocolCodec.COMMAND_SYNC_TIME, payload);
+        assertEquals(0x01, packet[1] & 0xFF);
+        assertEquals(13, packet.length);
+    }
+
+    @Test
+    public void encodesFormattedDashboardTimeWithLocalZone() {
+        byte[] payload = BleProtocolCodec.queryTimePayload(
+                0, TimeZone.getTimeZone("GMT+08:00"), Locale.US
+        );
+
+        assertEquals("01.01.1970 08:00:00:GMT+08:00", new String(payload, StandardCharsets.UTF_8));
+        assertEquals(0x55, BleProtocolCodec.frame(BleProtocolCodec.COMMAND_QUERY_TIME, payload)[1] & 0xFF);
+    }
+
     @Test
     public void buildsFramedBuildNetRequest() {
         byte[] packet = BleProtocolCodec.frame(BleProtocolCodec.COMMAND_BUILD_NET, new byte[0]);

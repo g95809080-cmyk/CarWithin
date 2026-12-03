@@ -108,6 +108,7 @@ public final class PhoneHotspotController {
     private final Runnable discoveryTick = this::discoverHotspotInterface;
     private final Runnable p2pPollTick = this::pollP2pGroup;
     private final Runnable p2pStartupTimeout = this::onP2pStartupTimedOut;
+    private final Runnable p2pClaimRetry = this::startP2pGroupHotspot;
     private final Set<String> baselineInterfaceNames = new HashSet<>();
 
     private WifiManager.LocalOnlyHotspotReservation reservation;
@@ -116,6 +117,8 @@ public final class PhoneHotspotController {
     private Runnable p2pScheduledAction;
     private int p2pOperationGen;
     private boolean p2pClaimed;
+    private long p2pClaimDeadline;
+    private boolean recoveredPreviousGroup;
     private boolean p2pGroupAccepted;
     private boolean p2pGroupFormedObserved;
     private boolean p2pQueryInFlight;
@@ -213,9 +216,18 @@ public final class PhoneHotspotController {
             return;
         }
         if (!P2pGroupOwnership.claimHotspot()) {
-            fail("上一个 WLAN 直连热点仍在使用或清理，请稍后重试");
+            if (p2pClaimDeadline == 0) {
+                listener.log("等待上一次 WLAN 直连热点清理…");
+                p2pClaimDeadline = SystemClock.elapsedRealtime() + P2P_CLEANUP_TIMEOUT_MS;
+            }
+            if (SystemClock.elapsedRealtime() >= p2pClaimDeadline) {
+                fail("上一个 WLAN 直连热点仍在使用或清理，请稍后重试");
+            } else {
+                main.postDelayed(p2pClaimRetry, P2P_CLEANUP_POLL_MS);
+            }
             return;
         }
+        p2pClaimDeadline = 0;
         p2pClaimed = true;
         final int gen = ++p2pOperationGen;
         WifiP2pManager.Channel channel;
@@ -262,7 +274,7 @@ public final class PhoneHotspotController {
             p2pManager.requestGroupInfo(channel, group -> {
                 if (!isP2pGenActive(gen) || p2pChannel != channel) return;
                 if (group != null) {
-                    fail("检测到已有 WLAN 直连组，请先在系统设置断开后重试");
+                    recoverPreviousGroupOrFail(group);
                 } else {
                     createP2pGroupAttempt(gen, use5Ghz);
                 }
@@ -270,6 +282,22 @@ public final class PhoneHotspotController {
         } catch (RuntimeException error) {
             fallbackOrFailFromP2p("查询 WLAN 直连组失败：" + safeMessage(error));
         }
+    }
+
+    private void recoverPreviousGroupOrFail(WifiP2pGroup group) {
+        String ssid = stripQuotes(group.getNetworkName());
+        String password = stripQuotes(group.getPassphrase());
+        if (recoveredPreviousGroup
+                || !P2pGroupOwnership.matchesSavedHotspot(context, group.isGroupOwner(), ssid, password)) {
+            fail("检测到已有 WLAN 直连组，请先在系统设置断开后重试");
+            return;
+        }
+        recoveredPreviousGroup = true;
+        listener.log("发现 CarWithin 上次建立的 WLAN 直连热点，正在清理后重连…");
+        expectedP2pSsid = ssid;
+        expectedP2pPassword = password;
+        p2pGroupFormedObserved = true;
+        releaseP2p(this::startP2pGroupHotspot);
     }
 
     private void createP2pGroupAttempt(int gen, boolean use5Ghz) {
@@ -282,6 +310,10 @@ public final class PhoneHotspotController {
         expectedP2pSsid = generateP2pSsid();
         expectedP2pPassword = generateP2pPassphrase();
         String attemptSsid = expectedP2pSsid;
+        if (!P2pGroupOwnership.saveHotspot(context, expectedP2pSsid, expectedP2pPassword)) {
+            p2pCreateFailed(gen, use5Ghz, "无法保存 WLAN 直连热点归属");
+            return;
+        }
         try {
             WifiP2pConfig config = new WifiP2pConfig.Builder()
                     .setNetworkName(expectedP2pSsid)
@@ -316,6 +348,7 @@ public final class PhoneHotspotController {
     }
 
     private void p2pCreateFailed(int gen, boolean use5Ghz, String reason) {
+        P2pGroupOwnership.forgetHotspot(context, expectedP2pSsid, expectedP2pPassword);
         expectedP2pSsid = "";
         expectedP2pPassword = "";
         if (use5Ghz) {
@@ -333,7 +366,7 @@ public final class PhoneHotspotController {
                 if (group == null) {
                     fallbackOrFailFromP2p("WLAN 直连热点创建失败（" + reason + "）");
                 } else {
-                    fail("检测到已有 WLAN 直连组，请先在系统设置断开后重试");
+                    recoverPreviousGroupOrFail(group);
                 }
             });
         } catch (RuntimeException error) {
@@ -907,6 +940,7 @@ public final class PhoneHotspotController {
 
     private void releaseP2p(Runnable onReleased) {
         p2pOperationGen++;
+        main.removeCallbacks(p2pClaimRetry);
         main.removeCallbacks(p2pPollTick);
         main.removeCallbacks(p2pStartupTimeout);
         cancelScheduledP2pAction();
@@ -999,10 +1033,11 @@ public final class PhoneHotspotController {
         private void onGroupInfo(WifiP2pGroup group) {
             if (finished) return;
             if (group != null) {
-                if (matchesHotspotGroup(group, ssid, password)) {
+                if (removeAccepted) {
+                    schedulePoll();
+                } else if (matchesHotspotGroup(group, ssid, password)) {
                     waitForLateGroup = false;
-                    if (removeAccepted) schedulePoll();
-                    else removeGroup();
+                    removeGroup();
                 } else if (waitForLateGroup && !creationRejected) {
                     reportFailure();
                     schedulePoll();
@@ -1077,6 +1112,12 @@ public final class PhoneHotspotController {
             main.removeCallbacks(cleanupTimeout);
             p2pCleanup = null;
             closeP2pChannel(channel);
+            if (cleared) {
+                P2pGroupOwnership.forgetHotspot(context, ssid, password);
+                listener.log("已确认 CarWithin 的 WLAN 直连热点断开");
+            } else if (onReleased == null) {
+                listener.log("未能确认 WLAN 直连热点断开，已保留归属以供下次重连清理");
+            }
             P2pGroupOwnership.releaseHotspot();
             if (!cleared) reportFailure();
             else if (onReleased != null && !reportedFailure && !closed) onReleased.run();

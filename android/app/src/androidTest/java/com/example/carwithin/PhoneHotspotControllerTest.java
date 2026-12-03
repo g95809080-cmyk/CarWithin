@@ -141,19 +141,8 @@ public class PhoneHotspotControllerTest {
                 });
         P2pController[] client = new P2pController[1];
         try {
-            assertNull("test requires a phone without an existing P2P group", readGroup(manager, observer));
-            WifiP2pConfig config = new WifiP2pConfig.Builder().setNetworkName(ssid)
-                    .setPassphrase(password).build();
-            manager.createGroup(observer, config, null);
-            long deadline = SystemClock.elapsedRealtime() + 5_000;
-            WifiP2pGroup group;
-            do {
-                group = readGroup(manager, observer);
-                if (group != null) break;
-                SystemClock.sleep(100);
-            } while (SystemClock.elapsedRealtime() < deadline);
-            assertNotNull("test group did not form", group);
-            assertEquals(ssid, group.getNetworkName());
+            createObservedGroup(manager, observer, ssid, password);
+            assertTrue(P2pGroupOwnership.saveHotspot(context, ssid, password + "x"));
             instrumentation.runOnMainSync(hotspot::start);
             assertTrue(hotspotFailed.await(5, TimeUnit.SECONDS));
             assertTrue(hotspotMessage.get().contains("已有 WLAN 直连组"));
@@ -192,8 +181,71 @@ public class PhoneHotspotControllerTest {
                 } while (group != null && ssid.equals(group.getNetworkName())
                         && SystemClock.elapsedRealtime() < deadline);
             }
+            P2pGroupOwnership.forgetHotspot(context, ssid, password + "x");
             observer.close();
         }
+    }
+
+    @Test
+    public void replacesAResidualHotspotWithSavedCredentials() throws Exception {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            assumeTrue("requires Android 10 or newer", false);
+            return;
+        }
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context context = instrumentation.getTargetContext();
+        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(),
+                Build.VERSION.SDK_INT >= 33 ? Manifest.permission.NEARBY_WIFI_DEVICES
+                        : Manifest.permission.ACCESS_FINE_LOCATION);
+        WifiP2pManager manager = context.getSystemService(WifiP2pManager.class);
+        WifiP2pManager.Channel observer = manager.initialize(context, Looper.getMainLooper(), null);
+        assertNotNull(observer);
+        String ssid = PhoneHotspotController.generateP2pSsid();
+        String password = PhoneHotspotController.generateP2pPassphrase();
+        String laterAttemptPassword = password + "x";
+        try {
+            createObservedGroup(manager, observer, ssid, password);
+            assertTrue(P2pGroupOwnership.saveHotspot(context, ssid, password));
+            assertTrue(P2pGroupOwnership.saveHotspot(context, ssid, laterAttemptPassword));
+
+            PhoneHotspotController.Credentials newHotspot =
+                    runHotspotStrategy(PhoneHotspotController.Strategy.P2P_GROUP_ONLY);
+            assertFalse("expected a new group", ssid.equals(newHotspot.ssid()));
+            assertNull("new group should also be cleaned", readGroup(manager, observer));
+            assertFalse(P2pGroupOwnership.matchesSavedHotspot(context, true, ssid, password));
+            assertTrue(P2pGroupOwnership.matchesSavedHotspot(
+                    context, true, ssid, laterAttemptPassword
+            ));
+        } finally {
+            WifiP2pGroup remaining = readGroup(manager, observer);
+            if (remaining != null && P2pGroupOwnership.matchesHotspot(
+                    ssid, password, remaining.isGroupOwner(), remaining.getNetworkName(), remaining.getPassphrase()
+            )) {
+                manager.removeGroup(observer, null);
+            }
+            P2pGroupOwnership.forgetHotspot(context, ssid, password);
+            P2pGroupOwnership.forgetHotspot(context, ssid, laterAttemptPassword);
+            observer.close();
+        }
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    private static void createObservedGroup(
+            WifiP2pManager manager, WifiP2pManager.Channel observer, String ssid, String password
+    ) throws InterruptedException {
+        assertNull("test requires a phone without an existing P2P group", readGroup(manager, observer));
+        WifiP2pConfig config = new WifiP2pConfig.Builder().setNetworkName(ssid)
+                .setPassphrase(password).build();
+        manager.createGroup(observer, config, null);
+        long deadline = SystemClock.elapsedRealtime() + 5_000;
+        WifiP2pGroup group;
+        do {
+            group = readGroup(manager, observer);
+            if (group != null) break;
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        assertNotNull("test group did not form", group);
+        assertEquals(ssid, group.getNetworkName());
     }
 
     private static WifiP2pGroup readGroup(WifiP2pManager manager, WifiP2pManager.Channel channel)
