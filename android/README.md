@@ -10,7 +10,7 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 从 [本仓库 GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
-大阳 VRX150 完成实车配网、重连和时钟验证前，Android 适配版使用 `1.0.7-beta.N`。`versionCode` 用于 Android 安装和更新排序。
+大阳 VRX150 适配已进入 Android `1.0.7` 正式版，对应 GitHub 标签 `v1.0.7-android`。从 `1.0.7-beta.N` 升级时，请从 Releases 手动下载一次 APK，旧版应用内更新识别不了 `-android` 标签。同签名的测试包可直接覆盖安装。
 
 ## 开始使用
 
@@ -29,7 +29,7 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 | 九号 KZ110 5 寸 | 已验证 OPPO 同机 CarLife 到仪表出画 |
 | 九号 7 寸、九号 4.3 寸 | 实验模式，待对应仪表验证 |
 | 台铃 4.3 寸、极核 6.2 寸 | 已接入协议预设，待 CarWithin 真机验证 |
-| 大阳 VRX150 | 已在 OPPO PHY110 实车出画，重连和仪表时钟待复测 |
+| 大阳 VRX150 | 众测在 OPPO PHY110（Android 17）确认首次出画、断开重连、退出后仪表时钟正常，锁屏及切后台时投屏继续运行 |
 
 ## 问题反馈
 

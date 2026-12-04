@@ -16,7 +16,7 @@ internal object AndroidUpdates {
     private const val DAY = 24 * 60 * 60 * 1000L
     private const val RETRY = 15 * 60 * 1000L
     private val safeTag = Regex(
-        "v[0-9]+\\.[0-9]+\\.[0-9]+(?:-(?:beta|alpha|rc)\\.[0-9]+)?"
+        "v[0-9]+\\.[0-9]+\\.[0-9]+(?:-android|-(?:beta|alpha|rc)\\.[0-9]+)?"
     )
     private val safeApk = Regex("[a-zA-Z0-9._-]+\\.apk")
     private val digest = Regex("[a-fA-F0-9]{64}")
@@ -94,7 +94,7 @@ internal object AndroidUpdates {
         val minSdk = json.optInt("minSdk", 26)
         val apk = json.getString("apkName")
         val sha256 = json.getString("sha256")
-        check(tag == "v$version" &&
+        check((tag == "v$version" || tag == "v$version-android") &&
             build > 0 && minSdk >= 26 && safeApk.matches(apk) && digest.matches(sha256)
         ) { "Android 更新清单内容无效" }
         val download = "$REPO/releases/download/$tag/$apk"

@@ -10,7 +10,7 @@ This Android adaptation is maintained by 野性生长实验室. Android APKs and
 
 Choose a version with an Android APK from this fork's [GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases), then open the APK and follow the Android installation prompts. The minimum installation target is Android 8.0 (API 26). Same-phone CarLife also requires a compatible system car connectivity component. The first version was tested with OPPO Car+. Compatibility with other phones, OS versions, and Car+ versions requires device testing.
 
-The current VRX150 beta is `1.0.7-beta.2`. `versionCode` is only used for Android install/update ordering and is not the public version number.
+The Android `1.0.7` release is tagged `v1.0.7-android` on GitHub. If you are upgrading from a `1.0.7-beta.N` build, download the APK from Releases once. The beta updater cannot recognize the `-android` tag. You can install over a beta signed with the same key.
 
 ## Quick start
 
@@ -29,7 +29,7 @@ Settings offers 20, 25, and 30 FPS for local CarLife and the Ninebot 5-inch prof
 | Ninebot KZ110 5-inch | CarLife display verified through the OPPO phone |
 | Ninebot 7-inch and 4.3-inch | Experimental profiles, hardware verification pending |
 | Tailing 4.3-inch and ZEEHO 6.2-inch | Protocol presets included, CarWithin hardware verification pending |
-| Dayang VRX150 5-inch | BLE, phone hotspot, and dashboard PXC stream negotiation verified; physical display confirmation pending |
+| Dayang VRX150 5-inch | A community test on OPPO PHY110 (Android 17) confirmed first projection, reconnection, dashboard clock retention after exit, and continued projection while locked or backgrounded |
 
 ## Feedback
 

@@ -8,6 +8,7 @@ class AndroidUpdatesTagTest {
     @Test
     fun acceptsStableAndBetaReleaseTags() {
         assertTrue(AndroidUpdates.isSupportedTag("v1.0.7"))
+        assertTrue(AndroidUpdates.isSupportedTag("v1.0.7-android"))
         assertTrue(AndroidUpdates.isSupportedTag("v1.0.7-beta.1"))
         assertTrue(AndroidUpdates.isSupportedTag("v1.0.7-beta.2"))
         assertTrue(AndroidUpdates.isSupportedTag("v1.0.7-rc.1"))
