@@ -1,16 +1,10 @@
 package com.example.carwithin;
 
-import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.pm.PackageManager;
-import android.net.ConnectivityManager;
-import android.net.LinkProperties;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.net.wifi.SoftApConfiguration;
 import android.net.wifi.WifiConfiguration;
@@ -25,15 +19,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 
 import java.net.Inet4Address;
-import java.net.InetAddress;
-import java.net.InterfaceAddress;
-import java.net.NetworkInterface;
 import java.security.SecureRandom;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -87,8 +74,8 @@ public final class PhoneHotspotController {
     private static final long P2P_POLL_INTERVAL_MS = 250;
     private static final long P2P_RETRY_DELAY_MS = 300;
     private static final long P2P_CLEANUP_TIMEOUT_MS = 5_000;
-    private static final long P2P_CANCEL_OBSERVATION_MS = 1_500;
     private static final long P2P_CLEANUP_POLL_MS = 200;
+    private static final long P2P_CANCEL_OBSERVATION_MS = 1_500;
     private static final long P2P_LATE_GROUP_TIMEOUT_MS = 125_000;
 
     private static final String P2P_SSID_PREFIX = "DIRECT-CW-";
@@ -106,7 +93,7 @@ public final class PhoneHotspotController {
     private final boolean deferLocalFallbackToForeground;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable discoveryTick = this::discoverHotspotInterface;
-    private final Runnable p2pPollTick = this::pollP2pGroup;
+    private final Runnable p2pPollTick = () -> inspectP2pGroup(this.p2pOperationGen);
     private final Runnable p2pStartupTimeout = this::onP2pStartupTimedOut;
     private final Runnable p2pClaimRetry = this::startP2pGroupHotspot;
     private final Set<String> baselineInterfaceNames = new HashSet<>();
@@ -191,7 +178,7 @@ public final class PhoneHotspotController {
             fail("此手机无法创建 Wi-Fi 热点");
             return;
         }
-        if (!hasWifiPermission()) {
+        if (!AppPermissions.hasWifi(context)) {
             fail("请先授予附近 Wi-Fi / 定位权限");
             return;
         }
@@ -200,13 +187,6 @@ public final class PhoneHotspotController {
         } else {
             startLocalOnlyHotspotNow();
         }
-    }
-
-    private boolean hasWifiPermission() {
-        String permission = Build.VERSION.SDK_INT >= 33
-                ? Manifest.permission.NEARBY_WIFI_DEVICES
-                : Manifest.permission.ACCESS_FINE_LOCATION;
-        return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void startP2pGroupHotspot() {
@@ -334,7 +314,7 @@ public final class PhoneHotspotController {
                 @Override
                 public void onFailure(int reason) {
                     if (!isP2pGenActive(gen) || p2pChannel != channel) {
-                        if (p2pCleanup != null && p2pCleanup.ssid.equals(attemptSsid)) {
+                        if (p2pCleanup != null && attemptSsid.equals(p2pCleanup.ssid)) {
                             p2pCleanup.creationRejected = true;
                         }
                         return;
@@ -374,10 +354,6 @@ public final class PhoneHotspotController {
         }
     }
 
-    private void pollP2pGroup() {
-        inspectP2pGroup(p2pOperationGen);
-    }
-
     private void inspectP2pGroup(int gen) {
         if (!isP2pGenActive(gen) || !p2pGroupAccepted || ready || p2pChannel == null || p2pQueryInFlight) {
             return;
@@ -392,7 +368,7 @@ public final class PhoneHotspotController {
                 }
                 if (info == null || !info.groupFormed || !info.isGroupOwner
                         || !(info.groupOwnerAddress instanceof Inet4Address ownerIp)
-                        || ownerIp.isAnyLocalAddress() || ownerIp.isLoopbackAddress()) {
+                        || !HotspotSubnet.isUsableIpv4(ownerIp)) {
                     p2pQueryInFlight = false;
                     scheduleP2pPoll(gen);
                     return;
@@ -412,7 +388,7 @@ public final class PhoneHotspotController {
                         return;
                     }
                     p2pGroupFormedObserved = true;
-                    HotspotInterface found = findP2pInterface(iface, ownerIp);
+                    HotspotSubnet.HotspotInterface found = HotspotSubnet.findP2pInterface(iface, ownerIp);
                     if (found == null) {
                         scheduleP2pPoll(gen);
                         return;
@@ -420,23 +396,16 @@ public final class PhoneHotspotController {
                     main.removeCallbacks(p2pStartupTimeout);
                     main.removeCallbacks(p2pPollTick);
                     cancelScheduledP2pAction();
-                    activeMode = Mode.P2P_GROUP;
-                    hotspotLocal = found.address();
-                    hotspotIface = found.name();
-                    hotspotPrefix = found.prefixLength();
-                    ready = true;
-                    listener.log("手机 WLAN 直连热点已确认：" + hotspotIface + " "
-                            + hotspotLocal.getHostAddress() + "/" + hotspotPrefix
-                            + " (SSID=" + ssid + ")");
-                    listener.ready(new Credentials(
+                    publishReady(
+                            Mode.P2P_GROUP,
                             ssid,
                             password,
                             "WPA2",
-                            hotspotLocal,
-                            hotspotIface,
-                            hotspotPrefix,
-                            Mode.P2P_GROUP
-                    ));
+                            found,
+                            "手机 WLAN 直连热点已确认：" + found.name() + " "
+                                    + found.address().getHostAddress() + "/" + found.prefixLength()
+                                    + " (SSID=" + ssid + ")"
+                    );
                 });
             });
         } catch (RuntimeException error) {
@@ -555,7 +524,8 @@ public final class PhoneHotspotController {
         if (closed || ready || localHotspotStarted) return;
         localHotspotStarted = true;
         localHotspotStartPending = false;
-        captureInterfaceBaseline();
+        baselineInterfaceNames.clear();
+        baselineInterfaceNames.addAll(HotspotSubnet.captureInterfaceNames());
         listener.log("仪表要求手机热点，正在创建本地热点…");
         try {
             wifi.startLocalOnlyHotspot(new WifiManager.LocalOnlyHotspotCallback() {
@@ -621,23 +591,28 @@ public final class PhoneHotspotController {
         pendingPassword = password;
         pendingAuth = auth;
         listener.log("手机热点已创建：SSID=" + ssid + "，正在确认热点接口…");
-        beginInterfaceDiscovery();
+        discovering = true;
+        discoveryDeadline = SystemClock.elapsedRealtime() + DISCOVERY_TIMEOUT_MS;
+        discoverHotspotInterface();
     }
 
     /** Probe route bound to the real AP address discovered before the BLE handshake. */
     public P2pController.Route probeRoute(String carIp, String targetName) {
-        return buildRoute(carIp, requireHotspotLocal(), targetName);
+        if (!ready || closed || hotspotLocal == null) {
+            throw new IllegalStateException("手机热点接口尚未确认");
+        }
+        return buildRoute(carIp, hotspotLocal, targetName);
     }
 
     public boolean canRouteCandidate(String carIp, String mask) {
-        return hotspotLocal != null && inHotspotSubnet(carIp, mask, hotspotLocal);
+        return hotspotLocal != null && HotspotSubnet.inHotspotSubnet(carIp, mask, hotspotLocal, hotspotPrefix);
     }
 
     public boolean isConfirmedProbeAddress(String carIp, String mask, Inet4Address local) {
         return local != null
                 && hotspotLocal != null
                 && local.equals(hotspotLocal)
-                && inHotspotSubnet(carIp, mask, local);
+                && HotspotSubnet.inHotspotSubnet(carIp, mask, local, hotspotPrefix);
     }
 
     /**
@@ -661,7 +636,7 @@ public final class PhoneHotspotController {
                             + " 不是本次手机热点接口地址"
             );
         }
-        if (!inHotspotSubnet(carIp, mask, confirmedLocal)) {
+        if (!HotspotSubnet.inHotspotSubnet(carIp, mask, confirmedLocal, hotspotPrefix)) {
             throw new IllegalArgumentException(
                     "探测本机地址 " + confirmedLocal.getHostAddress()
                             + " 不在仪表 0x53 子网 " + carIp + "/" + mask + " 内"
@@ -670,24 +645,8 @@ public final class PhoneHotspotController {
         return buildRoute(carIp, confirmedLocal, targetName);
     }
 
-    private Inet4Address requireHotspotLocal() {
-        if (!ready || closed || hotspotLocal == null) {
-            throw new IllegalStateException("手机热点接口尚未确认");
-        }
-        return hotspotLocal;
-    }
-
     static boolean inReportedSubnet(String carIp, String mask, Inet4Address local) {
-        if (local == null || local.isAnyLocalAddress() || local.isLoopbackAddress()) return false;
-        long car = ipv4ToLong(carIp);
-        long netmask = ipv4ToLong(mask);
-        long localValue = ipv4ToLong(local.getHostAddress());
-        if (car < 0 || netmask < 0 || localValue < 0 || !isContiguousMask(netmask)) return false;
-        return (car & netmask) == (localValue & netmask);
-    }
-
-    private boolean inHotspotSubnet(String carIp, String mask, Inet4Address local) {
-        return inHotspotSubnet(carIp, mask, local, hotspotPrefix);
+        return HotspotSubnet.inReportedSubnet(carIp, mask, local);
     }
 
     static boolean inHotspotSubnet(
@@ -696,17 +655,7 @@ public final class PhoneHotspotController {
             Inet4Address local,
             int apPrefix
     ) {
-        long apMask = prefixToMask(apPrefix);
-        if (apMask < 0) return false;
-        long car = ipv4ToLong(carIp);
-        long localValue = ipv4ToLong(local.getHostAddress());
-        if (car < 0 || localValue < 0) return false;
-        if ((car & apMask) != (localValue & apMask)) return false;
-        long reported = ipv4ToLong(mask);
-        if (reported >= 0 && isContiguousMask(reported)) {
-            return (car & reported) == (localValue & reported);
-        }
-        return true;
+        return HotspotSubnet.inHotspotSubnet(carIp, mask, local, apPrefix);
     }
 
     private P2pController.Route buildRoute(
@@ -717,8 +666,8 @@ public final class PhoneHotspotController {
         if (!ready || closed) {
             throw new IllegalStateException("手机热点尚未就绪");
         }
-        Inet4Address remote = parseIpv4(carIp);
-        if (remote == null || remote.isAnyLocalAddress() || remote.isLoopbackAddress()) {
+        Inet4Address remote = HotspotSubnet.parseIpv4(carIp);
+        if (!HotspotSubnet.isUsableIpv4(remote)) {
             throw new IllegalArgumentException("仪表回报的热点地址无效");
         }
         String name = targetName == null || targetName.isBlank() ? "EasyConn" : targetName.trim();
@@ -727,59 +676,21 @@ public final class PhoneHotspotController {
         return new P2pController.Route(target, iface, local, remote, null);
     }
 
-    private static boolean isNonHotspotInterface(String name) {
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        return lower.startsWith("rmnet")
-                || lower.startsWith("ccmni")
-                || lower.startsWith("pdp")
-                || lower.startsWith("tun")
-                || lower.startsWith("ppp")
-                || lower.startsWith("p2p")
-                || lower.startsWith("aware")
-                || lower.startsWith("nan");
-    }
-
-    private void captureInterfaceBaseline() {
-        baselineInterfaceNames.clear();
-        try {
-            for (NetworkInterface network : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (network == null || network.isLoopback()) continue;
-                String name = network.getName();
-                if (name != null && !name.isBlank()) {
-                    baselineInterfaceNames.add(name);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void beginInterfaceDiscovery() {
-        discovering = true;
-        discoveryDeadline = SystemClock.elapsedRealtime() + DISCOVERY_TIMEOUT_MS;
-        discoverHotspotInterface();
-    }
-
     private void discoverHotspotInterface() {
         if (closed || ready || !discovering) return;
-        HotspotInterface found = findHotspotInterface();
+        HotspotSubnet.HotspotInterface found =
+                HotspotSubnet.findHotspotInterface(context, baselineInterfaceNames);
         if (found != null) {
-            activeMode = Mode.LOCAL_ONLY_HOTSPOT;
-            hotspotLocal = found.address();
-            hotspotIface = found.name();
-            hotspotPrefix = found.prefixLength();
-            ready = true;
             discovering = false;
-            listener.log("手机热点接口已确认：" + hotspotIface + " "
-                    + hotspotLocal.getHostAddress() + "/" + hotspotPrefix);
-            listener.ready(new Credentials(
+            publishReady(
+                    Mode.LOCAL_ONLY_HOTSPOT,
                     pendingSsid,
                     pendingPassword,
                     pendingAuth,
-                    hotspotLocal,
-                    hotspotIface,
-                    hotspotPrefix,
-                    Mode.LOCAL_ONLY_HOTSPOT
-            ));
+                    found,
+                    "手机热点接口已确认：" + found.name() + " "
+                            + found.address().getHostAddress() + "/" + found.prefixLength()
+            );
             return;
         }
         if (SystemClock.elapsedRealtime() >= discoveryDeadline) {
@@ -790,120 +701,29 @@ public final class PhoneHotspotController {
         main.postDelayed(discoveryTick, DISCOVERY_INTERVAL_MS);
     }
 
-    private HotspotInterface findHotspotInterface() {
-        Set<String> staInterfaces = findStaInterfaces();
-        List<HotspotInterface> fresh = new ArrayList<>();
-        for (HotspotInterface candidate : allIpv4Interfaces()) {
-            String name = candidate.name();
-            String lower = name.toLowerCase(Locale.ROOT);
-            if (isNonHotspotInterface(lower)) continue;
-            if (staInterfaces.contains(name)) continue;
-            if (baselineInterfaceNames.contains(name)) continue;
-            fresh.add(candidate);
-        }
-        return chooseWifiInterface(fresh);
-    }
-
-    private static HotspotInterface chooseWifiInterface(List<HotspotInterface> candidates) {
-        HotspotInterface onlyWifi = null;
-        for (HotspotInterface candidate : candidates) {
-            if (!isWifiLike(candidate.name())) continue;
-            if (onlyWifi != null) return null;
-            onlyWifi = candidate;
-        }
-        return onlyWifi;
-    }
-
-    private static boolean isWifiLike(String name) {
-        String lower = name.toLowerCase(Locale.ROOT);
-        return lower.contains("wlan")
-                || lower.startsWith("ap")
-                || lower.startsWith("softap")
-                || lower.contains("wifi");
-    }
-
-    private Set<String> findStaInterfaces() {
-        Set<String> names = new HashSet<>();
-        ConnectivityManager manager =
-                (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (manager == null) return names;
-        try {
-            for (Network network : manager.getAllNetworks()) {
-                NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
-                if (capabilities == null
-                        || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    continue;
-                }
-                LinkProperties properties = manager.getLinkProperties(network);
-                if (properties != null
-                        && properties.getInterfaceName() != null
-                        && !properties.getInterfaceName().isBlank()) {
-                    names.add(properties.getInterfaceName());
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return names;
-    }
-
-    private static List<HotspotInterface> allIpv4Interfaces() {
-        List<HotspotInterface> result = new ArrayList<>();
-        try {
-            for (NetworkInterface network : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (network == null || !network.isUp() || network.isLoopback()) continue;
-                String name = network.getName();
-                if (name == null || name.isBlank()) continue;
-                for (InterfaceAddress address : network.getInterfaceAddresses()) {
-                    if (address.getAddress() instanceof Inet4Address ipv4
-                            && !ipv4.isAnyLocalAddress() && !ipv4.isLoopbackAddress()) {
-                        result.add(new HotspotInterface(name, ipv4, address.getNetworkPrefixLength()));
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return result;
-    }
-
-    private static HotspotInterface findP2pInterface(String ifaceName, Inet4Address expectedIp) {
-        if (expectedIp == null || expectedIp.isAnyLocalAddress() || expectedIp.isLoopbackAddress()) {
-            return null;
-        }
-        try {
-            if (ifaceName != null && !ifaceName.isBlank()) {
-                NetworkInterface exact = NetworkInterface.getByName(ifaceName);
-                HotspotInterface matched = matchInterfaceAddress(exact, expectedIp);
-                if (matched != null) return matched;
-            }
-            for (NetworkInterface network : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (network == null) continue;
-                String name = network.getName();
-                if (name == null || !name.toLowerCase(Locale.ROOT).startsWith("p2p")) continue;
-                HotspotInterface matched = matchInterfaceAddress(network, expectedIp);
-                if (matched != null) return matched;
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
-    }
-
-    private static HotspotInterface matchInterfaceAddress(
-            NetworkInterface network,
-            Inet4Address expectedIp
+    private void publishReady(
+            Mode mode,
+            String ssid,
+            String password,
+            String auth,
+            HotspotSubnet.HotspotInterface found,
+            String logMessage
     ) {
-        try {
-            if (network == null || !network.isUp() || network.isLoopback()) return null;
-            String name = network.getName();
-            if (name == null || name.isBlank()) return null;
-            for (InterfaceAddress address : network.getInterfaceAddresses()) {
-                int prefix = address.getNetworkPrefixLength();
-                if (expectedIp.equals(address.getAddress()) && prefix > 0 && prefix <= 30) {
-                    return new HotspotInterface(name, expectedIp, prefix);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
+        activeMode = mode;
+        hotspotLocal = found.address();
+        hotspotIface = found.name();
+        hotspotPrefix = found.prefixLength();
+        ready = true;
+        listener.log(logMessage);
+        listener.ready(new Credentials(
+                ssid,
+                password,
+                auth,
+                hotspotLocal,
+                hotspotIface,
+                hotspotPrefix,
+                mode
+        ));
     }
 
     private boolean isP2pGenActive(int gen) {
@@ -970,7 +790,11 @@ public final class PhoneHotspotController {
             }
         }
         p2pCleanup = new P2pCleanup(
-                channel, expectedP2pSsid, expectedP2pPassword, waitForLateGroup, onReleased
+                channel,
+                expectedP2pSsid,
+                expectedP2pPassword,
+                waitForLateGroup,
+                onReleased
         );
         expectedP2pSsid = "";
         expectedP2pPassword = "";
@@ -1058,15 +882,13 @@ public final class PhoneHotspotController {
             observationEnds = Long.MAX_VALUE;
             try {
                 p2pManager.cancelConnect(channel, new WifiP2pManager.ActionListener() {
-                    @Override
-                    public void onSuccess() {
+                    @Override public void onSuccess() {
                         if (finished) return;
                         observationEnds = SystemClock.elapsedRealtime() + P2P_CANCEL_OBSERVATION_MS;
                         schedulePoll();
                     }
 
-                    @Override
-                    public void onFailure(int reason) {
+                    @Override public void onFailure(int reason) {
                         schedulePoll();
                     }
                 });
@@ -1078,14 +900,12 @@ public final class PhoneHotspotController {
         private void removeGroup() {
             try {
                 p2pManager.removeGroup(channel, new WifiP2pManager.ActionListener() {
-                    @Override
-                    public void onSuccess() {
+                    @Override public void onSuccess() {
                         removeAccepted = true;
                         schedulePoll();
                     }
 
-                    @Override
-                    public void onFailure(int reason) {
+                    @Override public void onFailure(int reason) {
                         schedulePoll();
                     }
                 });
@@ -1110,7 +930,7 @@ public final class PhoneHotspotController {
             main.removeCallbacks(poll);
             main.removeCallbacks(responseTimeout);
             main.removeCallbacks(cleanupTimeout);
-            p2pCleanup = null;
+            if (p2pCleanup == this) p2pCleanup = null;
             closeP2pChannel(channel);
             if (cleared) {
                 P2pGroupOwnership.forgetHotspot(context, ssid, password);
@@ -1205,52 +1025,6 @@ public final class PhoneHotspotController {
         );
     }
 
-    private static Inet4Address parseIpv4(String value) {
-        if (value == null || !value.trim().matches("\\d{1,3}(?:\\.\\d{1,3}){3}")) {
-            return null;
-        }
-        try {
-            for (String part : value.trim().split("\\.")) {
-                if (Integer.parseInt(part) > 255) return null;
-            }
-            InetAddress parsed = InetAddress.getByName(value.trim());
-            return parsed instanceof Inet4Address address ? address : null;
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    private static long ipv4ToLong(String value) {
-        if (value == null || !value.trim().matches("\\d{1,3}(?:\\.\\d{1,3}){3}")) {
-            return -1;
-        }
-        long result = 0;
-        for (String part : value.trim().split("\\.")) {
-            int octet;
-            try {
-                octet = Integer.parseInt(part);
-            } catch (NumberFormatException error) {
-                return -1;
-            }
-            if (octet > 255) return -1;
-            result = (result << 8) | octet;
-        }
-        return result;
-    }
-
-    private static boolean isContiguousMask(long mask) {
-        if (mask == 0) return false;
-        long inverted = (~mask) & 0xFFFFFFFFL;
-        return (inverted & (inverted + 1)) == 0;
-    }
-
-    private static long prefixToMask(int prefix) {
-        if (prefix <= 0 || prefix > 32) return -1;
-        return prefix == 32
-                ? 0xFFFFFFFFL
-                : (0xFFFFFFFFL << (32 - prefix)) & 0xFFFFFFFFL;
-    }
-
     private static String stripQuotes(String value) {
         if (value == null) return "";
         String clean = value.trim();
@@ -1262,16 +1036,7 @@ public final class PhoneHotspotController {
 
     private void fail(String message) {
         if (closed) return;
-        closed = true;
-        localHotspotStartPending = false;
-        main.removeCallbacks(discoveryTick);
-        discovering = false;
-        releaseP2p(null);
-        if (reservation != null) {
-            closeReservation(reservation);
-            reservation = null;
-        }
-        ready = false;
+        close();
         listener.failed(message);
     }
 
@@ -1289,6 +1054,4 @@ public final class PhoneHotspotController {
     }
 
     private record HotspotConfig(String ssid, String password, String auth) {}
-    private record HotspotInterface(String name, Inet4Address address, int prefixLength) {}
-
 }

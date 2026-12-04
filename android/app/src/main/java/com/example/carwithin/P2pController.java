@@ -1,6 +1,5 @@
 package com.example.carwithin;
 
-import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.*;
 import android.content.pm.PackageManager;
@@ -78,8 +77,7 @@ public final class P2pController {
     }
     private boolean ready() {
         if(closed||manager==null||channel==null){listener.log("此设备的 P2P 服务不可用");return false;}
-        String permission=Build.VERSION.SDK_INT>=33?Manifest.permission.NEARBY_WIFI_DEVICES:Manifest.permission.ACCESS_FINE_LOCATION;
-        if(context.checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED){listener.log("请先授予附近 Wi-Fi / 定位权限");return false;}
+        if(!AppPermissions.hasWifi(context)){listener.log("请先授予附近 Wi-Fi / 定位权限");return false;}
         return true;
     }
     public void scan() {
@@ -218,11 +216,7 @@ public final class P2pController {
                 fail("当前 WLAN 直连组主已变化，请重新确认仪表");
                 return;
             }
-            String devName=(owner.deviceName!=null && !owner.deviceName.isBlank()) ? owner.deviceName
-                    : (group.getNetworkName()!=null && !group.getNetworkName().isBlank() ? group.getNetworkName() : fallbackName);
-            String mac=(owner.deviceAddress!=null && owner.deviceAddress.matches("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"))
-                    ? owner.deviceAddress : "02:00:00:00:00:00";
-            target=new Target(devName,mac);
+            target=new Target(groupDisplayName(group,fallbackName),owner.deviceAddress);
             rememberClientGroup(group);
             verify(gen);
         });
@@ -240,11 +234,17 @@ public final class P2pController {
                 return;
             }
             WifiP2pDevice owner=group.getOwner();
-            String name=(owner.deviceName!=null && !owner.deviceName.isBlank()) ? owner.deviceName
-                    : (group.getNetworkName()!=null && !group.getNetworkName().isBlank() ? group.getNetworkName() : "未知仪表");
+            String name=groupDisplayName(group,"未知仪表");
             String mac=(owner.deviceAddress!=null && !owner.deviceAddress.isBlank()) ? owner.deviceAddress : "";
             listener.onGroup(P2pGroupOwnership.usableAddress(mac) ? new GroupInfo(name,mac) : null);
         });
+    }
+
+    private static String groupDisplayName(WifiP2pGroup group, String fallback) {
+        WifiP2pDevice owner = group.getOwner();
+        if (owner != null && owner.deviceName != null && !owner.deviceName.isBlank()) return owner.deviceName;
+        if (group.getNetworkName() != null && !group.getNetworkName().isBlank()) return group.getNetworkName();
+        return fallback;
     }
 
     private void findTarget(int gen, long deadline, boolean startDiscovery) {
@@ -374,17 +374,11 @@ public final class P2pController {
         submittedPeerAddress = "";
     }
     private static Inet4Address findLocalIpv4(String iface, Inet4Address gateway) throws SocketException {
-        Inet4Address fallback = null;
+        Inet4Address[] fallback = new Inet4Address[1];
         if (iface != null && !iface.isBlank()) {
             NetworkInterface ni = NetworkInterface.getByName(iface);
-            if (ni != null) {
-                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
-                    if (ia.getAddress() instanceof Inet4Address ip && !ip.isLoopbackAddress() && !ip.equals(gateway)) {
-                        if (sharesSubnet(ip, ia.getNetworkPrefixLength(), gateway)) return ip;
-                        if (fallback == null) fallback = ip;
-                    }
-                }
-            }
+            Inet4Address matched = matchInterfaceIpv4(ni, gateway, fallback, true);
+            if (matched != null) return matched;
         }
         Enumeration<NetworkInterface> all = NetworkInterface.getNetworkInterfaces();
         if (all != null) {
@@ -393,26 +387,24 @@ public final class P2pController {
                 if (!ni.isUp() || ni.isLoopback()) continue;
                 String name = ni.getName();
                 if (iface != null && !iface.isBlank() && !iface.equals(name) && !name.startsWith("p2p")) continue;
-                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
-                    if (ia.getAddress() instanceof Inet4Address ip && !ip.isLoopbackAddress() && !ip.equals(gateway)) {
-                        if (sharesSubnet(ip, ia.getNetworkPrefixLength(), gateway)) return ip;
-                        if (fallback == null && name.startsWith("p2p")) fallback = ip;
-                    }
-                }
+                Inet4Address matched = matchInterfaceIpv4(ni, gateway, fallback, name.startsWith("p2p"));
+                if (matched != null) return matched;
             }
         }
-        return fallback;
+        return fallback[0];
     }
 
-    private static boolean sharesSubnet(Inet4Address local, short prefixLen, Inet4Address gateway) {
-        if (prefixLen < 1 || prefixLen > 32) return false;
-        int mask = -1 << (32 - prefixLen);
-        return (ipv4ToInt(local) & mask) == (ipv4ToInt(gateway) & mask);
-    }
-
-    private static int ipv4ToInt(Inet4Address addr) {
-        byte[] b = addr.getAddress();
-        return ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16) | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
+    private static Inet4Address matchInterfaceIpv4(
+            NetworkInterface ni, Inet4Address gateway, Inet4Address[] fallback, boolean captureFallback
+    ) {
+        if (ni == null) return null;
+        for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+            if (ia.getAddress() instanceof Inet4Address ip && !ip.isLoopbackAddress() && !ip.equals(gateway)) {
+                if (HotspotSubnet.sharesSubnet(ip, ia.getNetworkPrefixLength(), gateway)) return ip;
+                if (captureFallback && fallback[0] == null) fallback[0] = ip;
+            }
+        }
+        return null;
     }
 
     private void retryVerification(int gen, int check) {

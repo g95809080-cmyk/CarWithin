@@ -72,9 +72,7 @@ public final class WifiApConnector {
                 .setNetworkSpecifier(builder.build())
                 .build();
 
-        String safeMac = EasyConnQrParser.normalizeMac(macHint);
-        String targetMac = safeMac.isEmpty() ? "02:00:00:00:00:00" : safeMac;
-        Target target = new Target(cleanSsid, targetMac);
+        Target target = createTarget(cleanSsid, macHint);
 
         ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
             private boolean settled;
@@ -150,8 +148,7 @@ public final class WifiApConnector {
     private void adoptCurrentWifi(String labelName, String macHint, int gen) {
         if (closed || generation != gen || cm == null) return;
         String name = (labelName == null || labelName.isBlank()) ? "Wi-Fi 仪表" : labelName.trim();
-        String safeMac = EasyConnQrParser.normalizeMac(macHint);
-        Target target = new Target(name, safeMac.isEmpty() ? "02:00:00:00:00:00" : safeMac);
+        Target target = createTarget(name, macHint);
 
         for (Network net : cm.getAllNetworks()) {
             NetworkCapabilities caps = cm.getNetworkCapabilities(net);
@@ -168,6 +165,11 @@ public final class WifiApConnector {
             }
         }
         listener.status("当前未连接到任何 Wi-Fi，请先连接仪表热点", false);
+    }
+
+    private static Target createTarget(String name, String macHint) {
+        String safeMac = EasyConnQrParser.normalizeMac(macHint);
+        return new Target(name, safeMac.isEmpty() ? "02:00:00:00:00:00" : safeMac);
     }
 
     private static P2pController.Route buildRoute(Target target, Network network, LinkProperties lp) {
