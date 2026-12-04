@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import androidx.core.graphics.createBitmap
 
 internal enum class CarLifeCanvasPreset(val title: String, val width: Int, val height: Int) {
     ULTRAWIDE_1200("1200×544（赛600超宽满屏）", 1200, 544),
@@ -26,15 +27,19 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
     DAYANG_VRX150("大阳 VRX150（亿连）", StreamProfile.easyConnDefault());
 
     val isEasyConn: Boolean get() = this == EASYCONN_PXC || this == DAYANG_VRX150
-    val requestWidth: Int get() = if (isEasyConn) CarLifeCanvasPreset.ULTRAWIDE_1200.width else InstrumentOutput.WIDTH
-    val requestHeight: Int get() = if (isEasyConn) CarLifeCanvasPreset.ULTRAWIDE_1200.height else InstrumentOutput.HEIGHT
+    fun requestWidth(preset: CarLifeCanvasPreset): Int = if (isEasyConn) preset.width else InstrumentOutput.WIDTH
+    fun requestHeight(preset: CarLifeCanvasPreset): Int = if (isEasyConn) preset.height else InstrumentOutput.HEIGHT
 
     fun matches(name: String?) = when (this) {
         EASYCONN_PXC, DAYANG_VRX150 -> DeviceCatalog.easyConnCandidate(name)
-        NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
+        NINEBOT_SEVEN -> name?.matches(NINEBOT_SEVEN_PATTERN) == true
         TAILING -> DeviceCatalog.tailingCandidate(name)
         ZEEHO -> DeviceCatalog.zeehoCandidate(name)
         else -> DeviceCatalog.ninebotCandidate(name)
+    }
+
+    private companion object {
+        val NINEBOT_SEVEN_PATTERN = Regex("DIRECT-[A-Za-z0-9]{8}")
     }
 }
 
@@ -58,7 +63,7 @@ internal class VideoPreview {
             previous
         } else {
             previous?.recycle()
-            Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888).also { bitmap = it }
+            createBitmap(frame.width, frame.height).also { bitmap = it }
         }
         Canvas(target).drawBitmap(frame, 0f, 0f, paint)
         serial++
@@ -71,7 +76,7 @@ internal class VideoPreview {
         serial++
     }
 
-    fun source(profile: StreamProfile): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
+    fun source(): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
         private var drawn = -1L
         private var fresh = false
         private var updates = 0L
@@ -82,16 +87,15 @@ internal class VideoPreview {
             if (drawn != serial) {
                 val cw = canvas.width.toFloat()
                 val ch = canvas.height.toFloat()
-                when (scaleMode) {
+                val mode = scaleMode
+                when (mode) {
                     StreamProfile.Scale.STRETCH -> area.set(0f, 0f, cw, ch)
-                    StreamProfile.Scale.CROP -> {
-                        val ratio = maxOf(cw / picture.width, ch / picture.height)
-                        val rw = picture.width * ratio
-                        val rh = picture.height * ratio
-                        area.set((cw - rw) / 2f, (ch - rh) / 2f, (cw + rw) / 2f, (ch + rh) / 2f)
-                    }
-                    StreamProfile.Scale.FIT -> {
-                        val ratio = minOf(cw / picture.width, ch / picture.height)
+                    StreamProfile.Scale.CROP, StreamProfile.Scale.FIT -> {
+                        val ratio = if (mode == StreamProfile.Scale.CROP) {
+                            maxOf(cw / picture.width, ch / picture.height)
+                        } else {
+                            minOf(cw / picture.width, ch / picture.height)
+                        }
                         val rw = picture.width * ratio
                         val rh = picture.height * ratio
                         area.set((cw - rw) / 2f, (ch - rh) / 2f, (cw + rw) / 2f, (ch + rh) / 2f)
@@ -124,12 +128,9 @@ internal class InstrumentOutput(
     onLog: (String) -> Unit,
     onFinished: () -> Unit,
 ) {
-    private val session = MirrorSession(context, route, null, false, profile, preview?.source(profile), object : MirrorSession.Listener {
+    private val session = MirrorSession(context, route, null, false, profile, preview?.source(), object : MirrorSession.Listener {
         override fun log(message: String) {
-            if (!message.startsWith("FPS：") && !message.startsWith("手机耗时") &&
-                !message.startsWith("新来源帧") && !message.startsWith("封包/发送") &&
-                !message.startsWith("节奏：") && !message.startsWith("RTCP #") &&
-                !message.startsWith("KCP待确认")) onLog(message)
+            if (VERBOSE_LOG_PREFIXES.none(message::startsWith)) onLog(message)
         }
         override fun stats(message: String) = onStatus(message)
         override fun finished() = onFinished()
@@ -142,5 +143,6 @@ internal class InstrumentOutput(
         const val WIDTH = 848
         const val HEIGHT = 480
         const val FPS = 20
+        private val VERBOSE_LOG_PREFIXES = listOf("FPS：", "手机耗时", "新来源帧", "封包/发送", "节奏：", "RTCP #", "KCP待确认")
     }
 }
