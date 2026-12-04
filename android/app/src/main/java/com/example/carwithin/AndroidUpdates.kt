@@ -1,11 +1,12 @@
 package com.example.carwithin
 
 import android.content.Context
-import android.os.Build
+import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -43,9 +44,9 @@ internal object AndroidUpdates {
     }
 
     fun markChecked(context: Context, success: Boolean) {
-        context.getSharedPreferences("android_updates", Context.MODE_PRIVATE).edit()
-            .putLong("next_check", System.currentTimeMillis() + if (success) DAY else RETRY)
-            .apply()
+        context.getSharedPreferences("android_updates", Context.MODE_PRIVATE).edit {
+            putLong("next_check", System.currentTimeMillis() + if (success) DAY else RETRY)
+        }
     }
 
     internal fun isSupportedTag(tag: String): Boolean = safeTag.matches(tag)
@@ -128,7 +129,7 @@ internal object AndroidUpdates {
             if (allowMissing && code == 404) return null
             check(code == 200) { "GitHub 返回 HTTP " + code }
             val bytes = connection.inputStream.use { stream ->
-                val result = java.io.ByteArrayOutputStream()
+                val result = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
                     val read = stream.read(buffer)
