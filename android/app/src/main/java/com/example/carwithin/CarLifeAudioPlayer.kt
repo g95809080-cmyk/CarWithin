@@ -10,6 +10,7 @@ import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.example.carwithin.vendor.carlife.CarLifeLink
 
 /** Plays PCM streams received from the CarLife MEDIA (9240) and TTS (9241) channels. */
@@ -22,6 +23,10 @@ internal class CarLifeAudioPlayer(
     private var deviceCallbackRegistered = false
 
     private class Slot(val tts: Boolean) {
+        val tag: String get() = if (tts) "TTS" else "MEDIA"
+        val defaultSampleRate: Int get() = if (tts) 16000 else 48000
+        val defaultChannelMask: Int
+            get() = if (tts) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         var track: AudioTrack? = null
         var sampleRate = 0
         var channelMask = 0
@@ -43,12 +48,12 @@ internal class CarLifeAudioPlayer(
     }
 
     fun init(tts: Boolean, rawSampleRate: Int, rawChannelConfig: Int, rawSampleFormat: Int) {
-        val slot = if (tts) ttsSlot else mediaSlot
-        val sr = rawSampleRate.takeIf { it in 8000..96000 } ?: if (tts) 16000 else 48000
+        val slot = slotFor(tts)
+        val sr = rawSampleRate.takeIf { it in 8000..96000 } ?: slot.defaultSampleRate
         val ch = when (rawChannelConfig) {
             1, AudioFormat.CHANNEL_OUT_MONO -> AudioFormat.CHANNEL_OUT_MONO
             2, AudioFormat.CHANNEL_OUT_STEREO -> AudioFormat.CHANNEL_OUT_STEREO
-            else -> if (tts) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+            else -> slot.defaultChannelMask
         }
         val enc = when (rawSampleFormat) {
             8, AudioFormat.ENCODING_PCM_8BIT -> AudioFormat.ENCODING_PCM_8BIT
@@ -60,13 +65,13 @@ internal class CarLifeAudioPlayer(
 
     fun write(tts: Boolean, pcm: ByteArray) {
         if (pcm.isEmpty()) return
-        val slot = if (tts) ttsSlot else mediaSlot
+        val slot = slotFor(tts)
         synchronized(slot) {
             if (slot.track == null) {
                 prepareLocked(
                     slot,
-                    if (tts) 16000 else 48000,
-                    if (tts) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO,
+                    slot.defaultSampleRate,
+                    slot.defaultChannelMask,
                     AudioFormat.ENCODING_PCM_16BIT,
                 )
             }
@@ -80,16 +85,16 @@ internal class CarLifeAudioPlayer(
                 val routed = runCatching {
                     track.routedDevice?.let { "${it.type}(${it.id})" }
                 }.getOrNull() ?: "none"
-                android.util.Log.i(
+                Log.i(
                     "CarLifeAudio",
-                    "${if (tts) "TTS" else "MEDIA"} write#${slot.writeCount} out=$written routed=$routed",
+                    "${slot.tag} write#${slot.writeCount} out=$written routed=$routed",
                 )
             }
         }
     }
 
     fun control(tts: Boolean, messageId: Int) {
-        val slot = if (tts) ttsSlot else mediaSlot
+        val slot = slotFor(tts)
         synchronized(slot) {
             val track = slot.track ?: return
             when (messageId) {
@@ -142,8 +147,10 @@ internal class CarLifeAudioPlayer(
         listOf(mediaSlot, ttsSlot).forEach { slot ->
             synchronized(slot) { slot.track?.setPreferredDevice(target) }
         }
-        android.util.Log.i("CarLifeAudio", "切换物理音频输出：${deviceLabel(target)}")
+        Log.i("CarLifeAudio", "切换物理音频输出：${deviceLabel(target)}")
     }
+
+    private fun slotFor(tts: Boolean): Slot = if (tts) ttsSlot else mediaSlot
 
     private fun deviceLabel(device: AudioDeviceInfo): String {
         val kind = when (device.type) {
@@ -175,7 +182,7 @@ internal class CarLifeAudioPlayer(
         val minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding)
         if (minBuffer <= 0) {
             onLog(
-                "音频参数不受支持(${if (slot.tts) "TTS" else "MEDIA"}): " +
+                "音频参数不受支持(${slot.tag}): " +
                     "${sampleRate}Hz ch=$channelMask enc=$encoding",
             )
             return
@@ -209,7 +216,7 @@ internal class CarLifeAudioPlayer(
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         }.getOrElse {
-            onLog("创建音频播放失败(${if (slot.tts) "TTS" else "MEDIA"}): ${it.message}")
+            onLog("创建音频播放失败(${slot.tag}): ${it.message}")
             return
         }
         val target = pickPhysicalOutputDevice()
@@ -223,7 +230,7 @@ internal class CarLifeAudioPlayer(
         val channelName = if (channelMask == AudioFormat.CHANNEL_OUT_MONO) "单声道" else "立体声"
         val deviceDescription = target?.let { deviceLabel(it) } ?: "默认"
         onLog(
-            "CarLife ${if (slot.tts) "TTS" else "MEDIA"} 音频就绪：" +
+            "CarLife ${slot.tag} 音频就绪：" +
                 "${sampleRate}Hz $channelName → $deviceDescription",
         )
     }
