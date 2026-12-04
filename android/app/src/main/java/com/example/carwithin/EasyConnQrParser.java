@@ -94,7 +94,7 @@ public final class EasyConnQrParser {
         String name = firstNonEmpty(params.get("name"), ssid);
         String peerName = needsPeerScan
                 ? firstNonEmpty(params.get("name"), params.get("sn"), params.get("modelid"), params.get("productid"))
-                : firstNonEmpty(params.get("name"), ssid);
+                : name;
         String modelId = firstNonEmpty(params.get("modelid"), params.get("productid"));
         String sn = firstNonEmpty(params.get("sn"));
         String channel = firstNonEmpty(params.get("channel"), params.get("connect_channel"));
@@ -117,7 +117,7 @@ public final class EasyConnQrParser {
             else if ("T".equals(k)) auth = v;
         }
         if (ssid.isEmpty()) throw new IllegalArgumentException("WIFI 二维码缺少名称 (S:)");
-        LinkMode mode = ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-") ? LinkMode.WIFI_DIRECT : LinkMode.WIFI_AP;
+        LinkMode mode = isDirectSsid(ssid) ? LinkMode.WIFI_DIRECT : LinkMode.WIFI_AP;
         return new ParsedQr(ssid, pwd, "", "", ssid, ssid, "", "", "", auth, 0, mode, false, raw);
     }
 
@@ -150,13 +150,13 @@ public final class EasyConnQrParser {
         String ssid = decode(tail.substring(0, sharp)).trim();
         String pwd = decode(tail.substring(sharp + 1)).trim();
         if (ssid.isEmpty()) return null;
-        LinkMode mode = ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-") ? LinkMode.WIFI_DIRECT : LinkMode.WIFI_AP;
+        LinkMode mode = isDirectSsid(ssid) ? LinkMode.WIFI_DIRECT : LinkMode.WIFI_AP;
         return new ParsedQr(ssid, pwd, "", "", ssid, ssid, "", "", "", pwd.isEmpty() ? "OPEN" : "WPA2", 0, mode, false, raw);
     }
 
     private static LinkMode inferLinkMode(String raw, String ssid, int action, boolean needsPeerScan) {
         if (needsPeerScan) return LinkMode.WIFI_DIRECT;
-        if (ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-")) return LinkMode.WIFI_DIRECT;
+        if (isDirectSsid(ssid)) return LinkMode.WIFI_DIRECT;
         boolean hasP2p = (action & 8) != 0;
         boolean hasAp = (action & 3) != 0;
         if (hasP2p && !hasAp) return LinkMode.WIFI_DIRECT;
@@ -166,6 +166,10 @@ public final class EasyConnQrParser {
             return LinkMode.WIFI_DIRECT;
         }
         return LinkMode.WIFI_AP;
+    }
+
+    private static boolean isDirectSsid(String ssid) {
+        return ssid.toUpperCase(Locale.ROOT).startsWith("DIRECT-");
     }
 
     private static Map<String, String> parseQueryParams(String query) {

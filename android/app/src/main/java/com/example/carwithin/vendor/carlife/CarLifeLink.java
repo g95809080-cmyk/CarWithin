@@ -338,7 +338,7 @@ public final class CarLifeLink {
         daemon("carlife-cmd", () -> readLoop(Channel.CMD));
         daemon("carlife-video", () -> readLoop(Channel.VIDEO));
         for (Channel ch : new Channel[]{Channel.MEDIA, Channel.TTS, Channel.VR, Channel.DATA}) {
-            daemon("carlife-" + ch.name().toLowerCase(), () -> readLoop(ch));
+            daemon("carlife-" + ch.name().toLowerCase(java.util.Locale.ROOT), () -> readLoop(ch));
         }
         // 车机先发版本协商
         daemon("carlife-hello", () -> {

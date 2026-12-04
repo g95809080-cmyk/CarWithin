@@ -1,6 +1,5 @@
 package com.example.carwithin;
 
-import android.Manifest;
 import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
@@ -12,14 +11,12 @@ import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.Context;
-import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
@@ -134,7 +131,7 @@ public final class BleNetProvisioner {
 
     public BleNetProvisioner(Context context, String mac, Listener listener, boolean syncInstrumentClock) {
         this.context = context.getApplicationContext();
-        this.mac = mac == null ? "" : mac.trim().toLowerCase(java.util.Locale.ROOT);
+        this.mac = mac == null ? "" : mac.trim().toLowerCase(Locale.ROOT);
         this.listener = listener;
         this.syncInstrumentClock = syncInstrumentClock;
     }
@@ -142,9 +139,7 @@ public final class BleNetProvisioner {
     public void start() {
         if (started) return;
         started = true;
-        if (Build.VERSION.SDK_INT >= 31
-                && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED) {
+        if (!AppPermissions.hasBle(context)) {
             fail("请先授予附近设备权限，再通过蓝牙连接仪表");
             return;
         }
@@ -166,7 +161,7 @@ public final class BleNetProvisioner {
 
         final BluetoothDevice device;
         try {
-            device = adapter.getRemoteDevice(mac.toUpperCase(java.util.Locale.ROOT));
+            device = adapter.getRemoteDevice(mac.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException error) {
             fail("系统无法解析蓝牙地址 " + mac + "：" + safeMessage(error));
             return;
@@ -188,8 +183,7 @@ public final class BleNetProvisioner {
     public void close() {
         finished = true;
         networkHandoff = null;
-        main.removeCallbacksAndMessages(null);
-        writeQueue.clear();
+        stopPendingWork();
         closeGatt();
     }
 
@@ -348,17 +342,13 @@ public final class BleNetProvisioner {
             descriptor.setValue(value);
             accepted = gatt.writeDescriptor(descriptor);
         } catch (RuntimeException error) {
-            main.removeCallbacks(descriptorWriteFallback);
-            main.removeCallbacks(notificationTimeout);
-            descriptorWriteStarted = false;
+            clearDescriptorWritePending();
             log("CCCD 写入异常：" + safeMessage(error));
             accepted = false;
         }
         if (accepted) return;
 
-        main.removeCallbacks(notificationTimeout);
-        main.removeCallbacks(descriptorWriteFallback);
-        descriptorWriteStarted = false;
+        clearDescriptorWritePending();
         if (descriptorWriteAttempts < 2) {
             log("CCCD 写入被系统拒绝，稍后重试");
             main.postDelayed(this::beginNotificationSetup, 300L);
@@ -367,12 +357,16 @@ public final class BleNetProvisioner {
         }
     }
 
-    private void handleDescriptorWrite(BluetoothGattDescriptor descriptor, int status) {
-        if (finished || notificationsEnabled) return;
-        if (descriptor.getUuid() == null || !CCCD.equals(descriptor.getUuid())) return;
+    private void clearDescriptorWritePending() {
         main.removeCallbacks(notificationTimeout);
         main.removeCallbacks(descriptorWriteFallback);
         descriptorWriteStarted = false;
+    }
+
+    private void handleDescriptorWrite(BluetoothGattDescriptor descriptor, int status) {
+        if (finished || notificationsEnabled) return;
+        if (descriptor.getUuid() == null || !CCCD.equals(descriptor.getUuid())) return;
+        clearDescriptorWritePending();
         if (status != BluetoothGatt.GATT_SUCCESS) {
             log("订阅仪表蓝牙通知失败（status=" + status + "）");
             if (descriptorWriteAttempts < 2) {
@@ -449,55 +443,59 @@ public final class BleNetProvisioner {
             return;
         }
         if (ready || command == BleProtocolCodec.COMMAND_SYNC_TIME) return;
-        if (command == BleProtocolCodec.COMMAND_CLIENT_INFO) {
-            main.removeCallbacks(handshakeFallback);
-            int support;
-            try {
-                support = BleProtocolCodec.handshakeSupportFunction(frame.payload());
-            } catch (Exception error) {
-                log("0x30 握手响应格式异常：" + safeMessage(error));
-                if (!buildRequestSent) sendBuildNetRequest();
-                return;
+        switch (command) {
+            case BleProtocolCodec.COMMAND_CLIENT_INFO -> handleClientInfo(frame.payload());
+            case BleProtocolCodec.COMMAND_BUILD_NET -> {
+                main.removeCallbacks(handshakeFallback);
+                handleBuildNet(frame.payload());
             }
-            if (support < 0) {
-                log("0x30 握手响应缺少 supportFunction，继续尝试建网");
-            } else if ((support & 2) == 0) {
-                fail("仪表未声明支持蓝牙建网（supportFunction=" + support + "）");
-                return;
-            } else {
-                log("仪表支持蓝牙建网（supportFunction=" + support + "）");
+            case BleProtocolCodec.COMMAND_CAR_NET_INFO -> handleCarNetInfo(frame.payload());
+            default -> {
             }
-            sendBuildNetRequest();
+        }
+    }
+
+    private void handleClientInfo(byte[] payload) {
+        main.removeCallbacks(handshakeFallback);
+        int support;
+        try {
+            support = BleProtocolCodec.handshakeSupportFunction(payload);
+        } catch (Exception error) {
+            log("0x30 握手响应格式异常：" + safeMessage(error));
+            if (!buildRequestSent) sendBuildNetRequest();
             return;
         }
-        if (command == BleProtocolCodec.COMMAND_BUILD_NET) {
-            main.removeCallbacks(handshakeFallback);
-            handleBuildNet(frame.payload());
+        if (support < 0) {
+            log("0x30 握手响应缺少 supportFunction，继续尝试建网");
+        } else if ((support & 2) == 0) {
+            fail("仪表未声明支持蓝牙建网（supportFunction=" + support + "）");
+            return;
+        } else {
+            log("仪表支持蓝牙建网（supportFunction=" + support + "）");
+        }
+        sendBuildNetRequest();
+    }
+
+    private void handleCarNetInfo(byte[] payload) {
+        if (!phoneHotspotProvided) {
+            log("收到 0x53 车机网络信息，但尚未下发手机热点参数");
             return;
         }
-        if (command == BleProtocolCodec.COMMAND_CAR_NET_INFO) {
-            if (!phoneHotspotProvided) {
-                log("收到 0x53 车机网络信息，但尚未下发手机热点参数");
-                return;
-            }
-            final BleProtocolCodec.CarNetInfo info;
-            try {
-                info = BleProtocolCodec.parseCarNetInfo(frame.payload());
-            } catch (Exception error) {
-                log("0x53 车机网络信息格式异常：" + safeMessage(error));
-                return;
-            }
-            log("收到 0x53 车机网络：" + carNetSummary(info));
-            BleProtocolCodec.CarEndpoint endpoint = info.endpoints().stream()
-                    .filter(item -> BleProtocolCodec.isIpv4(item.ip()))
-                    .findFirst()
-                    .orElse(null);
-            if (endpoint == null) {
-                log("0x53 尚未包含有效仪表热点 IP，继续等待");
-                return;
-            }
-            listener.onCarNetInfo(info);
+        final BleProtocolCodec.CarNetInfo info;
+        try {
+            info = BleProtocolCodec.parseCarNetInfo(payload);
+        } catch (Exception error) {
+            log("0x53 车机网络信息格式异常：" + safeMessage(error));
+            return;
         }
+        log("收到 0x53 车机网络：" + carNetSummary(info));
+        boolean hasIpv4 = info.endpoints().stream()
+                .anyMatch(item -> BleProtocolCodec.isIpv4(item.ip()));
+        if (!hasIpv4) {
+            log("0x53 尚未包含有效仪表热点 IP，继续等待");
+            return;
+        }
+        listener.onCarNetInfo(info);
     }
 
     private void sendInstrumentClock(int command) {
@@ -570,9 +568,8 @@ public final class BleNetProvisioner {
             log("仪表返回的网络模式不是 WLAN 直连（mode=" + device.mode() + "），继续等待");
             return;
         }
-        String deviceMac = device.mac() == null ? "" : device.mac().trim().toLowerCase(java.util.Locale.ROOT);
-        if (!deviceMac.matches("(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
-                || deviceMac.equals("02:00:00:00:00:00")) {
+        String deviceMac = device.mac() == null ? "" : device.mac().trim().toLowerCase(Locale.ROOT);
+        if (!P2pGroupOwnership.usableAddress(deviceMac)) {
             fail("仪表返回的 WLAN 直连地址无效");
             return;
         }
@@ -580,10 +577,6 @@ public final class BleNetProvisioner {
         log("蓝牙配网成功：P2P " + deviceMac
                 + (device.ssid().isBlank() ? "" : " SSID=" + device.ssid()));
         finishAfterClockSync(() -> listener.onReady(device));
-    }
-
-    public void providePhoneHotspot(String ssid, String password, String auth) {
-        providePhoneHotspot(ssid, password, auth, "");
     }
 
     public void providePhoneHotspot(String ssid, String password, String auth, String ip) {
@@ -652,8 +645,7 @@ public final class BleNetProvisioner {
         if (finished || onReady == null) return;
         networkHandoff = null;
         finished = true;
-        main.removeCallbacksAndMessages(null);
-        writeQueue.clear();
+        stopPendingWork();
         onReady.run();
         main.postDelayed(this::closeGatt, 1_200L);
     }
@@ -691,12 +683,7 @@ public final class BleNetProvisioner {
                 if (canWrite(characteristic) && write == null) write = characteristic;
             }
             if (notify != null && write != null) {
-                return new Endpoint(
-                        "EasyConn " + serviceUuid,
-                        notify,
-                        write,
-                        !canNotify(notify) && canIndicate(notify)
-                );
+                return new Endpoint("EasyConn " + serviceUuid, notify, write, false);
             }
         }
         return null;
@@ -715,29 +702,26 @@ public final class BleNetProvisioner {
         if (notify == null || write == null || !canNotifyOrIndicate(notify) || !canWrite(write)) {
             return null;
         }
-        boolean notifyProper = canNotify(notify);
-        if (notifyUuid.equals(writeUuid)) {
-            return new Endpoint(label, notify, write, !notifyProper && canIndicate(notify));
-        }
-        return new Endpoint(label, notify, write, !notifyProper && canIndicate(notify));
+        return new Endpoint(label, notify, write, !hasProperty(notify, BluetoothGattCharacteristic.PROPERTY_NOTIFY)
+                && hasProperty(notify, BluetoothGattCharacteristic.PROPERTY_INDICATE));
+    }
+
+    private static boolean hasProperty(BluetoothGattCharacteristic characteristic, int mask) {
+        return (characteristic.getProperties() & mask) != 0;
     }
 
     private static boolean canNotify(BluetoothGattCharacteristic characteristic) {
-        return (characteristic.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
-    }
-
-    private static boolean canIndicate(BluetoothGattCharacteristic characteristic) {
-        return (characteristic.getProperties() & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
+        return hasProperty(characteristic, BluetoothGattCharacteristic.PROPERTY_NOTIFY);
     }
 
     private static boolean canNotifyOrIndicate(BluetoothGattCharacteristic characteristic) {
-        return canNotify(characteristic) || canIndicate(characteristic);
+        return hasProperty(characteristic, BluetoothGattCharacteristic.PROPERTY_NOTIFY
+                | BluetoothGattCharacteristic.PROPERTY_INDICATE);
     }
 
     private static boolean canWrite(BluetoothGattCharacteristic characteristic) {
-        int properties = characteristic.getProperties();
-        return (properties & (BluetoothGattCharacteristic.PROPERTY_WRITE
-                | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0;
+        return hasProperty(characteristic, BluetoothGattCharacteristic.PROPERTY_WRITE
+                | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE);
     }
 
     private static String properties(BluetoothGattCharacteristic characteristic) {
@@ -868,11 +852,15 @@ public final class BleNetProvisioner {
             return;
         }
         finished = true;
-        main.removeCallbacksAndMessages(null);
-        writeQueue.clear();
+        stopPendingWork();
         listener.onError(message == null || message.isBlank()
                 ? "蓝牙配网失败，请重试" : message);
         closeGatt();
+    }
+
+    private void stopPendingWork() {
+        main.removeCallbacksAndMessages(null);
+        writeQueue.clear();
     }
 
     private void closeGatt() {

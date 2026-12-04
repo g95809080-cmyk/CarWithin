@@ -5,7 +5,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -65,7 +64,7 @@ public final class BleProtocolCodec {
         packet[1] = (byte) command;
         packet[2] = (byte) length;
         System.arraycopy(body, 0, packet, 3, body.length);
-        packet[packet.length - 2] = checksum((byte) HEADER, (byte) command, length, body);
+        packet[packet.length - 2] = xorChecksum(packet, 0, packet.length - 2);
         packet[packet.length - 1] = (byte) FOOTER;
         return packet;
     }
@@ -108,14 +107,12 @@ public final class BleProtocolCodec {
 
     public static int handshakeSupportFunction(byte[] payload) {
         JsonObject root = JsonParser.parseString(text(payload)).getAsJsonObject();
-        Integer value = integer(root, "supportFunction");
-        return value == null ? -1 : value;
+        return intValue(root, "supportFunction", -1);
     }
 
     public static BuildNetStatus parseBuildNetStatus(byte[] payload) {
         JsonObject root = JsonParser.parseString(text(payload)).getAsJsonObject();
-        Integer parsedStatus = integer(root, "status");
-        int status = parsedStatus == null ? Integer.MIN_VALUE : parsedStatus;
+        int status = intValue(root, "status", Integer.MIN_VALUE);
         JsonObject raw = object(root, "carNetDeviceInfo");
         CarNetDevice device = null;
         if (raw != null) {
@@ -125,19 +122,15 @@ public final class BleProtocolCodec {
                     string(raw, "auth"),
                     string(raw, "mac"),
                     string(raw, "name"),
-                    integer(raw, "mode") == null ? 0 : integer(raw, "mode")
+                    intValue(raw, "mode", 0)
             );
         }
         return new BuildNetStatus(status, device);
     }
 
-    public static String carNetInfoJson(byte[] payload) {
-        return text(payload);
-    }
-
     public static CarNetInfo parseCarNetInfo(byte[] payload) {
         JsonObject root = JsonParser.parseString(text(payload)).getAsJsonObject();
-        int count = integer(root, "cnt") == null ? 0 : integer(root, "cnt");
+        int count = intValue(root, "cnt", 0);
         JsonElement rawData = root.get("data");
         JsonArray array = rawData != null && rawData.isJsonArray()
                 ? rawData.getAsJsonArray() : new JsonArray();
@@ -182,15 +175,15 @@ public final class BleProtocolCodec {
         return value == null || value.isJsonNull() ? "" : value.getAsString();
     }
 
-    private static Integer integer(JsonObject parent, String key) {
+    private static int intValue(JsonObject parent, String key, int fallback) {
         JsonElement value = parent.get(key);
-        return value == null || value.isJsonNull() ? null : value.getAsInt();
+        return value == null || value.isJsonNull() ? fallback : value.getAsInt();
     }
 
-    private static byte checksum(byte head, byte command, int length, byte[] payload) {
-        int value = (head & 0xFF) ^ (command & 0xFF) ^ (length & 0xFF);
-        for (byte b : payload) {
-            value ^= b & 0xFF;
+    private static byte xorChecksum(byte[] bytes, int start, int length) {
+        int value = 0;
+        for (int i = 0; i < length; i++) {
+            value ^= bytes[start + i] & 0xFF;
         }
         return (byte) value;
     }
@@ -227,7 +220,8 @@ public final class BleProtocolCodec {
                 if (size < total) {
                     break;
                 }
-                if ((buffer[total - 1] & 0xFF) != FOOTER || !validChecksum(length, total)) {
+                if ((buffer[total - 1] & 0xFF) != FOOTER
+                        || xorChecksum(buffer, 0, total - 2) != buffer[total - 2]) {
                     discard(1);
                     continue;
                 }
@@ -264,15 +258,6 @@ public final class BleProtocolCodec {
                 }
             }
             return -1;
-        }
-
-        private boolean validChecksum(int length, int total) {
-            int payloadLength = length - 4;
-            int value = (buffer[0] & 0xFF) ^ (buffer[1] & 0xFF) ^ length;
-            for (int i = 0; i < payloadLength; i++) {
-                value ^= buffer[3 + i] & 0xFF;
-            }
-            return (byte) value == buffer[total - 2];
         }
 
         private void discard(int count) {

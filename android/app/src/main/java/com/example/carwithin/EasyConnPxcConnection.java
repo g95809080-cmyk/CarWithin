@@ -1,6 +1,7 @@
 package com.example.carwithin;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
@@ -64,7 +65,6 @@ final class EasyConnPxcConnection implements AutoCloseable {
     private KeyPair keys;
     private String phoneId;
     private volatile String acceptedPackage = PKG_EASYRIDE;
-    private volatile String instrumentIdentity;
     private volatile Socket video;
     private volatile Socket reverseControl;
     private volatile boolean frameRequested;
@@ -77,9 +77,6 @@ final class EasyConnPxcConnection implements AutoCloseable {
     private volatile long framesSent;
     private volatile int dashboardSupportFunction;
     private volatile int dashboardSupportFunctionEx = -1;
-    private volatile String dashboardChannel = "";
-    private volatile String dashboardCarBrand = "";
-    private volatile String dashboardCarModel = "";
     private volatile boolean captureConfigured;
     private volatile boolean firstFrameSent;
     private volatile boolean switchedFrontAfterConfig;
@@ -174,9 +171,11 @@ final class EasyConnPxcConnection implements AutoCloseable {
                     + targetIp.getHostAddress() + " 不一致");
         }
         if (!ports.contains(PORT_PROBE_DEFAULT)) ports.add(PORT_PROBE_DEFAULT);
-        for (String fallbackPkg : new String[]{PKG_EASYRIDE, PKG_QJ_OBSERVED, PKG_CFMOTO_STD, context.getPackageName()}) {
+        for (String fallbackPkg : PROBE_PACKAGES) {
             if (!packages.contains(fallbackPkg)) packages.add(fallbackPkg);
         }
+        String selfPkg = context.getPackageName();
+        if (!packages.contains(selfPkg)) packages.add(selfPkg);
 
         IOException lastError = null;
         for (int attempt = 0; attempt < 2 && !closed; attempt++) {
@@ -220,10 +219,6 @@ final class EasyConnPxcConnection implements AutoCloseable {
             listener.log("探测 " + port + " 未接受：" + result.detail());
         }
         return result.accepted();
-    }
-
-    static boolean probePxc(P2pController.Route route, int port) {
-        return probePxcLocal(route, port) != null;
     }
 
     /**
@@ -402,19 +397,18 @@ final class EasyConnPxcConnection implements AutoCloseable {
                         String huName = info.optString("HUName", info.optString("huName", "EasyConn"));
                         String huid = info.optString("HUID", info.optString("huid", ""));
                         if (huid.isEmpty()) throw new IOException("仪表身份缺少 HUID");
-                        instrumentIdentity = huid;
                         dashboardSupportFunction = info.optInt("supportFunction", 0);
                         dashboardSupportFunctionEx = info.has("supportFunctionEx")
                                 ? info.optInt("supportFunctionEx", 0) : -1;
-                        dashboardChannel = info.optString("channel", "");
-                        dashboardCarBrand = info.optString("carBrand", "");
-                        dashboardCarModel = info.optString("carModel", "");
+                        String channel = info.optString("channel", "");
+                        String carBrand = info.optString("carBrand", "");
+                        String carModel = info.optString("carModel", "");
                         sendControl(s, cmd + 1, buildPhoneInfo(huid));
                         identified.countDown();
                         listener.log("仪表身份已验证：" + huName +
                                 " (HUID=" + huid.substring(0, Math.min(8, huid.length())) + "…" +
-                                "，channel=" + (dashboardChannel.isEmpty() ? "-" : dashboardChannel) +
-                                "，车型=" + joinVehicle(dashboardCarBrand, dashboardCarModel) + ")");
+                                "，channel=" + (channel.isEmpty() ? "-" : channel) +
+                                "，车型=" + joinVehicle(carBrand, carModel) + ")");
                         break;
                     }
                     case 0x103e0: {
@@ -473,10 +467,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
                         negotiatedWidth = cfg.width();
                         negotiatedHeight = cfg.height();
                         negotiatedFps = Math.max(15, Math.min(30, cfg.fps()));
-                        synchronized (s) {
-                            out.write(TailingProtocol.auxiliary(17, token, buildCaptureReply(cfg)));
-                            out.flush();
-                        }
+                        sendAuxiliary(s, out, 17, token, buildCaptureReply(cfg));
                         captureConfigured = true;
                         trySendSwitchFront(false);
                         configured.countDown();
@@ -485,32 +476,36 @@ final class EasyConnPxcConnection implements AutoCloseable {
                     }
                     case 48: {
                         byte[] ver = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(3).putInt(1).array();
-                        synchronized (s) { out.write(TailingProtocol.auxiliary(49, token, ver)); out.flush(); }
+                        sendAuxiliary(s, out, 49, token, ver);
                         break;
                     }
                     case 64:
-                        synchronized (s) { out.write(TailingProtocol.auxiliary(65, token, null)); out.flush(); }
+                        sendAuxiliary(s, out, 65, token, null);
                         break;
                     case 96:
-                        synchronized (s) {
-                            out.write(TailingProtocol.auxiliary(97, token, "{\"state\":0}".getBytes(StandardCharsets.UTF_8)));
-                            out.flush();
-                        }
+                        sendAuxiliary(s, out, 97, token, "{\"state\":0}".getBytes(StandardCharsets.UTF_8));
                         break;
                     case 112:
-                        synchronized (s) { out.write(TailingProtocol.auxiliary(113, token, null)); out.flush(); }
+                        sendAuxiliary(s, out, 113, token, null);
                         mediaStarted.countDown();
                         listener.log("仪表已请求开流（112 → 113）");
                         break;
                     case 32:
                         break;
                     default:
-                        synchronized (s) { out.write(TailingProtocol.auxiliary(32514, token, null)); out.flush(); }
+                        sendAuxiliary(s, out, 32514, token, null);
                         break;
                 }
             }
         } catch (Exception e) {
             fail(e);
+        }
+    }
+
+    private static void sendAuxiliary(Socket s, OutputStream out, int command, int token, byte[] payload) throws IOException {
+        synchronized (s) {
+            out.write(TailingProtocol.auxiliary(command, token, payload));
+            out.flush();
         }
     }
 
@@ -676,7 +671,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
 
     private void loadIdentity() throws Exception {
         synchronized (EasyConnPxcConnection.class) {
-            android.content.SharedPreferences prefs = context.getSharedPreferences("easyconn_identity", Context.MODE_PRIVATE);
+            SharedPreferences prefs = context.getSharedPreferences("easyconn_identity", Context.MODE_PRIVATE);
             String pub = prefs.getString("public", null);
             String priv = prefs.getString("private", null);
             if (pub != null && priv != null) {
