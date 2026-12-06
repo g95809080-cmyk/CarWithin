@@ -10,7 +10,7 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 从 [本仓库 GitHub Releases](https://github.com/g95809080-cmyk/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
-大阳 VRX150 适配已进入 Android `1.0.7` 正式版，对应 GitHub 标签 `v1.0.7-android`。从 `1.0.7-beta.N` 升级时，请从 Releases 手动下载一次 APK，旧版应用内更新识别不了 `-android` 标签。同签名的测试包可直接覆盖安装。
+大阳 VRX150 当前正式版为 Android `1.0.8`，对应 GitHub 标签 `v1.0.8-android`。这一版修复了连接时仪表时钟归零。从 `1.0.7-beta.N` 升级时，请从 Releases 手动下载一次 APK，旧版应用内更新识别不了 `-android` 标签。同签名的版本可直接覆盖安装。
 
 ## 开始使用
 

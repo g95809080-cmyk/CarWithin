@@ -1,6 +1,6 @@
 # 大阳 VRX150 Android 适配记录
 
-2026-12-04 更新。CarWithin Android `1.0.7` 收录了 `beta.4` 通过 VRX150 实车众测的适配改动。
+2026-12-07 更新。CarWithin Android `1.0.8` 包含 VRX150 连接时钟修复和投屏优化。
 
 ## 实车结果
 
@@ -112,12 +112,12 @@ VRX150 使用亿连骑行投屏，和钱江赛 600、新大洲本田 NS125LA、�
 ## 构建产物
 
 - APK：`CarWithin-Android-VRX150-debug.apk`
-- 版本为 `1.0.7 (13)`，标签为 `v1.0.7-android`，应用包名为 `com.xmz28.carwithin`
+- 版本为 `1.0.8 (14)`，标签为 `v1.0.8-android`，应用包名为 `com.xmz28.carwithin`
 - APK 大小和 SHA-256 见同一版本的 `update.json`
 
 ## 版本规则
 
-- VRX150 的预发布包使用 `1.0.7-beta.N`。实车通过出画、重连和时钟保持后，正式版本为 `1.0.7`。
+- VRX150 的早期预发布包使用 `1.0.7-beta.N`。实车验证通过后发布了 `1.0.7`，此次时钟修复发布为 `1.0.8`。
 - `versionCode` 用于 Android 安装和更新排序。每次发布新包时递增。
 
 ## 发布与支持
