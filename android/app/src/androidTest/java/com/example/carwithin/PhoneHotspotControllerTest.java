@@ -60,6 +60,44 @@ public class PhoneHotspotControllerTest {
     }
 
     @Test
+    public void afterCloseRunsOnceTheOwnedGroupIsGone() throws Exception {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context context = instrumentation.getTargetContext();
+        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(),
+                Build.VERSION.SDK_INT >= 33 ? Manifest.permission.NEARBY_WIFI_DEVICES
+                        : Manifest.permission.ACCESS_FINE_LOCATION);
+        WifiP2pManager manager = context.getSystemService(WifiP2pManager.class);
+        WifiP2pManager.Channel observer = manager.initialize(context, Looper.getMainLooper(), null);
+        assertNotNull(observer);
+        CountDownLatch ready = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        AtomicReference<String> failure = new AtomicReference<>();
+        PhoneHotspotController controller = new PhoneHotspotController(context,
+                new PhoneHotspotController.Listener() {
+                    @Override public void log(String message) {}
+                    @Override public void ready(PhoneHotspotController.Credentials credentials) { ready.countDown(); }
+                    @Override public void failed(String message) { failure.set(message); ready.countDown(); }
+                }, PhoneHotspotController.Strategy.P2P_GROUP_ONLY, true);
+        try {
+            instrumentation.runOnMainSync(controller::startFromForeground);
+            assertTrue("hotspot did not finish starting", ready.await(12, TimeUnit.SECONDS));
+            assertNull(failure.get());
+            assertNotNull(readGroup(manager, observer));
+            instrumentation.runOnMainSync(() -> {
+                controller.close();
+                controller.afterClose(closed::countDown);
+            });
+            assertTrue("hotspot teardown did not finish", closed.await(8, TimeUnit.SECONDS));
+            assertNull("post-exit work ran before the group was removed", readGroup(manager, observer));
+        } finally {
+            instrumentation.runOnMainSync(() -> {
+                controller.close();
+                if (Build.VERSION.SDK_INT >= 27) observer.close();
+            });
+        }
+    }
+
+    @Test
     public void closeDuringP2pStartupDoesNotLeakGroupOrFail() throws Exception {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         String permission = Build.VERSION.SDK_INT >= 33

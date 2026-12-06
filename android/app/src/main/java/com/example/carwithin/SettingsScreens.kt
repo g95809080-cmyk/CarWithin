@@ -205,13 +205,26 @@ internal fun DiagnosticsPage(
             service?.let(onStartCarLifeOnly)
         }
         Rule()
-        Setting(Icons.Outlined.Share, Indigo, "复制全部连接日志", enabled = state.logs.isNotEmpty()) { onCopyLogs(state.logs) }
+        Setting(
+            Icons.Outlined.Share, Indigo, "复制全部连接日志",
+            enabled = state.logs.isNotEmpty() || state.performanceLogs.isNotEmpty(),
+        ) {
+            val samples = state.performanceLogs
+            onCopyLogs(if (samples.isEmpty()) state.logs else state.logs + listOf("", "投屏性能") + samples)
+        }
     }
     Group("连接日志") {
         if (state.logs.isEmpty()) {
             Text("暂无日志", Modifier.padding(16.dp))
         } else {
             state.logs.forEach {
+                Text(it, Modifier.padding(horizontal = 16.dp, vertical = 7.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+    if (state.performanceLogs.isNotEmpty()) {
+        Group("投屏性能") {
+            state.performanceLogs.forEach {
                 Text(it, Modifier.padding(horizontal = 16.dp, vertical = 7.dp), style = MaterialTheme.typography.bodySmall)
             }
         }

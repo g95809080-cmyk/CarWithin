@@ -21,8 +21,12 @@ import com.example.carwithin.vendor.media.H264Decoder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.Executors
+
+private val diagnosticTimeFormat = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT)
 
 internal enum class CarLifeFallbackStage {
     NONE,
@@ -57,6 +61,7 @@ internal data class ProjectionState(
     val phoneHotspotStartRequestId: Int = 0,
     val awaitingInstrumentChoice: Boolean = false,
     val logs: List<String> = emptyList(),
+    val performanceLogs: List<String> = emptyList(),
 )
 
 class ProjectionService : Service() {
@@ -90,6 +95,13 @@ class ProjectionService : Service() {
     private lateinit var p2p: P2pController
     private lateinit var wifiAp: WifiApConnector
     private var bleProvisioner: BleNetProvisioner? = null
+    private var instrumentClock: BleNetProvisioner? = null
+    private var clockAfterExit: BleNetProvisioner? = null
+    private var awaitingInstrumentClockExitEpoch: Long? = null
+    private val expireInstrumentClockExit = Runnable {
+        awaitingInstrumentClockExitEpoch = null
+        releaseForegroundIfIdle()
+    }
     private var phoneHotspot: PhoneHotspotController? = null
     private var bleProvisioningQrKey: String = ""
     private var bleProvisioningGeneration: Int = 0
@@ -109,6 +121,7 @@ class ProjectionService : Service() {
         mutableState.update { it.copy(awaitingInstrumentChoice = false) }
     }
     private var route: P2pController.Route? = null
+    private var instrumentConnectionEpoch = 0L
     private var routeQrKey: String = ""
     private var routeTransport = RouteTransport.NONE
     private var pendingQrKey: String = ""
@@ -116,6 +129,9 @@ class ProjectionService : Service() {
     private var pendingTransport = RouteTransport.NONE
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
+    private var finishingOutput: InstrumentOutput? = null
+    private var finishingOutputEpoch = -1L
+    private var finishOutputAction: (() -> Unit)? = null
     private var foreground = false
     private var autoOutput = false
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
@@ -124,7 +140,7 @@ class ProjectionService : Service() {
         super.onCreate()
 
         val savedModel = InstrumentModel.entries.find { it.name == settings.getString("model", null) }
-        val savedScale = StreamProfile.Scale.values().find { it.name == settings.getString("scale", null) } ?: StreamProfile.Scale.FIT
+        val savedScale = loadScale(savedModel)
         val defaultCanvas = if (savedModel == InstrumentModel.DAYANG_VRX150) CarLifeCanvasPreset.COMPAT_800
         else CarLifeCanvasPreset.ULTRAWIDE_1200
         val savedCanvas = CarLifeCanvasPreset.entries.find { it.name == settings.getString("canvas_preset", null) } ?: defaultCanvas
@@ -167,6 +183,9 @@ class ProjectionService : Service() {
     }
 
     private fun beginConnection(confirmed: Boolean, transport: RouteTransport) {
+        clearInstrumentClockExitWait()
+        if (clockAfterExit != null) cancelExitClock()
+        instrumentConnectionEpoch++
         pendingQrKey = state.value.qr.identityKey
         pendingBindConfirmed = confirmed
         pendingTransport = transport
@@ -218,12 +237,67 @@ class ProjectionService : Service() {
         startBleProvisioning(owner)
     }
 
-    private fun closeBleProvisioning() {
+    private fun closeBleProvisioning(preserveExitClock: Boolean = false) {
+        clearInstrumentClockExitWait()
+        instrumentClock?.close()
+        instrumentClock = null
+        if (!preserveExitClock) cancelExitClock()
         bleProvisioningGeneration++
         bleProvisioner?.close()
         closePhoneHotspot()
         bleHandedOffToP2p = false
         clearBleSessionState()
+    }
+
+    private fun closeInstrumentClock() {
+        clearInstrumentClockExitWait()
+        instrumentClock?.close()
+        instrumentClock = null
+        cancelExitClock()
+    }
+
+    private fun cancelExitClock() {
+        val clock = clockAfterExit ?: return
+        clockAfterExit = null
+        clock.close()
+        main.post { releaseForegroundIfIdle() }
+    }
+
+    private fun retainInstrumentClock(provisioner: BleNetProvisioner) {
+        if (provisioner.hasClockLink()) instrumentClock = provisioner
+    }
+
+    private fun takeClockForExit(): BleNetProvisioner? {
+        val clock = instrumentClock?.takeIf { it.hasClockLink() } ?: return null
+        instrumentClock = null
+        cancelExitClock()
+        clockAfterExit = clock
+        keepRunning()
+        return clock
+    }
+
+    private fun refreshClockAfterExit(clock: BleNetProvisioner) {
+        if (clockAfterExit !== clock) return
+        clock.finishClockAfterDisconnect {
+            if (clockAfterExit === clock) {
+                clockAfterExit = null
+                releaseForegroundIfIdle()
+            }
+        }
+    }
+
+    private fun expectInstrumentClockExit() {
+        if (instrumentClock?.hasClockLink() != true) return
+        awaitingInstrumentClockExitEpoch = instrumentConnectionEpoch
+        main.removeCallbacks(expireInstrumentClockExit)
+        main.postDelayed(expireInstrumentClockExit, 5_000L)
+    }
+
+    private fun clearInstrumentClockExitWait() {
+        if (awaitingInstrumentClockExitEpoch == null) return
+        awaitingInstrumentClockExitEpoch = null
+        main.removeCallbacks(expireInstrumentClockExit)
+        main.post { releaseForegroundIfIdle() }
     }
 
     private fun clearBleSessionState() {
@@ -341,6 +415,7 @@ class ProjectionService : Service() {
     }
 
     private fun cancelInstrumentConnectionForQrChange() {
+        closeInstrumentClock()
         val hotspotRoute = routeTransport == RouteTransport.HOTSPOT
         val bleActive = bleProvisioner != null || bleProvisioningQrKey.isNotBlank() ||
                 phoneHotspot != null || hotspotRoute
@@ -377,6 +452,15 @@ class ProjectionService : Service() {
         }
         if (next == null) {
             if (route != null) stopOutput()
+            val exitClock = if (awaitingInstrumentClockExitEpoch == instrumentConnectionEpoch) {
+                clearInstrumentClockExitWait()
+                takeClockForExit()
+            } else {
+                instrumentClock?.close()
+                instrumentClock = null
+                null
+            }
+            instrumentConnectionEpoch++
             closePhoneHotspot()
             route = null
             routeQrKey = ""
@@ -387,6 +471,7 @@ class ProjectionService : Service() {
                 connecting = false,
                 output = if (autoOutput) "等待连接仪表" else it.output,
             ) }
+            if (exitClock != null) refreshClockAfterExit(exitClock)
             return
         }
 
@@ -398,6 +483,7 @@ class ProjectionService : Service() {
         )
         if (stale) {
             stopOutput()
+            instrumentConnectionEpoch++
             record("连接返回时二维码已更换，忽略旧仪表 " + next.target().name())
             mutableState.update { it.copy(connecting = false, connection = "二维码已更换，已忽略旧仪表连接") }
             route = null
@@ -429,13 +515,17 @@ class ProjectionService : Service() {
         val sameSession = !isNewRequest && previousSessionKey.isNotBlank() &&
                 previousSessionKey == current.qr.identityKey
         if (next != previousRoute && (!sameSession || wasOutputting)) stopOutput()
-        route = next
         val transport = when {
             pendingTransport != RouteTransport.NONE -> pendingTransport
             routeTransport != RouteTransport.NONE -> routeTransport
             current.qr.linkMode == EasyConnQrParser.LinkMode.WIFI_AP -> RouteTransport.AP
             else -> RouteTransport.P2P
         }
+        if (previousRoute?.target() != next.target() || routeTransport != transport) {
+            clearInstrumentClockExitWait()
+            instrumentConnectionEpoch++
+        }
+        route = next
         val sessionKey = RouteBindingPolicy.sessionKey(
             current.model.isEasyConn,
             isNewRequest,
@@ -500,8 +590,9 @@ class ProjectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
-            stopOutput()
+            if (state.value.testPattern) pauseOutput()
             stopCarLife()
+            if (output != null) pauseOutput()
         }
         return START_NOT_STICKY
     }
@@ -517,12 +608,15 @@ class ProjectionService : Service() {
         if (state.value.connecting || route != null) return
         val preset = if (model == InstrumentModel.DAYANG_VRX150) CarLifeCanvasPreset.COMPAT_800 else state.value.canvasPreset
         val nextFps = if (model == InstrumentModel.DAYANG_VRX150) 25 else state.value.fps
+        val scale = loadScale(model)
+        preview.scaleMode = scale
         mutableState.update {
             it.copy(
                 model = model,
                 width = model.requestWidth(preset),
                 height = model.requestHeight(preset),
                 fps = nextFps,
+                scale = scale,
             )
         }
         settings.edit {
@@ -535,8 +629,16 @@ class ProjectionService : Service() {
     internal fun selectScale(scale: StreamProfile.Scale) {
         preview.scaleMode = scale
         mutableState.update { it.copy(scale = scale) }
-        settings.edit { putString("scale", scale.name) }
+        settings.edit { putString(scalePreference(state.value.model), scale.name) }
         record("画面填充模式已切换为：" + scaleTitle(scale))
+    }
+
+    private fun scalePreference(model: InstrumentModel?) =
+        if (model == InstrumentModel.DAYANG_VRX150) "scale_vrx150" else "scale"
+
+    private fun loadScale(model: InstrumentModel?): StreamProfile.Scale {
+        val name = settings.getString(scalePreference(model), null)
+        return StreamProfile.Scale.entries.find { it.name == name } ?: StreamProfile.Scale.FIT
     }
 
     internal fun selectCanvasPreset(preset: CarLifeCanvasPreset) {
@@ -785,6 +887,7 @@ class ProjectionService : Service() {
             .ifBlank { "EasyConn" }
         val target = runCatching { Target(name, device.mac()) }.getOrNull()
         if (target == null) {
+            provisioner.close()
             clearBleSessionState()
             record("蓝牙配网成功，但仪表返回的 WLAN 直连信息无效")
             failConnectionState("仪表返回的 WLAN 直连信息无效")
@@ -793,6 +896,7 @@ class ProjectionService : Service() {
         record("蓝牙配网成功：${target.name()} ${target.mac()}，正在建立 WLAN 直连")
         mutableState.update { it.copy(connection = "正在连接 ${target.name()}…", connecting = true) }
         if (!p2p.connect(target, false, true)) {
+            provisioner.close()
             clearBleSessionState()
             clearBleFallback()
             record("蓝牙配网成功，但 P2P 连接未能启动，请检查 Wi-Fi 与定位权限")
@@ -801,6 +905,7 @@ class ProjectionService : Service() {
         }
         beginConnection(true, RouteTransport.P2P)
         bleHandedOffToP2p = true
+        retainInstrumentClock(provisioner)
         bleProvisioner = null
     }
 
@@ -931,6 +1036,7 @@ class ProjectionService : Service() {
                         return@completePhoneHotspot
                     }
                     beginConnection(true, RouteTransport.HOTSPOT)
+                    retainInstrumentClock(provisioner)
                     clearBleSessionState()
                     onRouteChanged(confirmed, RouteTransport.HOTSPOT)
                 }
@@ -987,13 +1093,38 @@ class ProjectionService : Service() {
     }
 
     internal fun disconnect() {
+        val disconnectedEpoch = instrumentConnectionEpoch
+        val disconnectedQr = state.value.qr.identityKey
+        val disconnectCurrent = {
+            if (instrumentConnectionEpoch == disconnectedEpoch && state.value.qr.identityKey == disconnectedQr
+            ) disconnectNow()
+        }
+        if (finishingOutput != null && finishingOutputEpoch == disconnectedEpoch && state.value.connected &&
+            !state.value.connecting
+        ) {
+            finishOutputAction = disconnectCurrent
+            return
+        }
+        if (state.value.model == InstrumentModel.DAYANG_VRX150 &&
+            stopOutput(graceful = true, afterStop = disconnectCurrent)
+        ) return
+        disconnectNow()
+    }
+
+    private fun disconnectNow() {
+        val hotspot = phoneHotspot
+        val clock = takeClockForExit()
         clearInstrumentChoiceWait()
-        closeBleProvisioning()
+        closeBleProvisioning(preserveExitClock = clock != null || clockAfterExit != null)
         clearBleFallback()
         cancelBlePermissionRequest()
         onRouteChanged(null)
         p2p.disconnect()
         wifiAp.disconnect()
+        if (clock != null) {
+            if (hotspot != null) hotspot.afterClose { refreshClockAfterExit(clock) }
+            else p2p.afterClientGroupRemoval { refreshClockAfterExit(clock) }
+        }
     }
 
     internal fun selectFps(fps: Int) {
@@ -1054,7 +1185,9 @@ class ProjectionService : Service() {
     }
 
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false): Boolean {
-        if (source != null || carLifeRequest != null) return false
+        if (source != null || carLifeRequest != null || finishingOutput != null) return false
+        clearInstrumentClockExitWait()
+        cancelExitClock()
         if (state.value.testPattern) stopOutput()
         keepRunning()
         val hostHint = CarLifeHostLauncher.hostHint(this)
@@ -1081,7 +1214,7 @@ class ProjectionService : Service() {
             startCarLifeAttempt(CarLifeFallbackStage.WAIT_INITIAL)
         }
         if (withInstrument && !instrumentPending) {
-            if (mayNeedPhoneHotspot && route != null) disconnect()
+            if (mayNeedPhoneHotspot && route != null) disconnectNow()
             prepareInstrument(canReconnect)
         }
         return !waitForInstrument
@@ -1165,7 +1298,7 @@ class ProjectionService : Service() {
     private fun bindCarLifeToInstrumentOutput(session: CarLifeSession) {
         if (state.value.testPattern) return
         if (output != null) {
-            session.enableInstrument(true)
+            session.enableInstrument(output)
         } else if (autoOutput && route != null && routeMatchesCurrentQr()) {
             startOutput(false)
         }
@@ -1283,7 +1416,7 @@ class ProjectionService : Service() {
     internal fun stopCarLife() {
         val session = source
         if (session != null) {
-            finishSource(session, "CarLife 已停止")
+            finishSource(session, "CarLife 已停止", graceful = true)
             return
         }
         if (carLifeRequest == null && carLifeFallbackStage == CarLifeFallbackStage.NONE) return
@@ -1309,26 +1442,45 @@ class ProjectionService : Service() {
         }
     }
 
-    private fun finishSource(session: CarLifeSession, message: String) {
+    private fun finishSource(session: CarLifeSession, message: String, graceful: Boolean = false) {
         if (source !== session) return
         val request = carLifeRequest
+        val hotspot = phoneHotspot
+        val epoch = instrumentConnectionEpoch
         clearCarLifeOwnedProvisioning(request)
         source = null
         autoOutput = false
         carLifeRequest = null
+        var finishing = false
         if (!state.value.testPattern) {
-            stopOutput()
-            mutableState.update { it.copy(output = "投屏已停止") }
+            val releaseHotspot = {
+                if (phoneHotspot === hotspot && instrumentConnectionEpoch == epoch) releaseHotspotRouteIfActive()
+            }
+            if (finishingOutput != null && finishingOutputEpoch == epoch) {
+                if (finishOutputAction == null) finishOutputAction = releaseHotspot
+                finishing = true
+            } else {
+                finishing = stopOutput(
+                    graceful = graceful && state.value.model == InstrumentModel.DAYANG_VRX150,
+                    afterStop = releaseHotspot,
+                )
+            }
         }
         session.close()
-        releaseHotspotRouteIfActive()
+        if (!finishing) releaseHotspotRouteIfActive()
         completeCarLifeStop(message)
     }
 
     private fun releaseHotspotRouteIfActive() {
         if (routeTransport == RouteTransport.HOTSPOT) {
+            val hotspot = phoneHotspot
+            val clock = takeClockForExit()
             closePhoneHotspot()
             onRouteChanged(null, RouteTransport.HOTSPOT)
+            if (clock != null) {
+                if (hotspot == null) refreshClockAfterExit(clock)
+                else hotspot.afterClose { refreshClockAfterExit(clock) }
+            }
         }
     }
 
@@ -1347,7 +1499,9 @@ class ProjectionService : Service() {
         releaseForegroundIfIdle()
     }
 
-    internal fun startOutput(testPattern: Boolean) {
+    internal fun startOutput(testPattern: Boolean) = startOutput(testPattern, allowDirectVideo = true)
+
+    private fun startOutput(testPattern: Boolean, allowDirectVideo: Boolean) {
         val target = route ?: return
         if (!testPattern && !routeMatchesCurrentQr()) {
             val message = "当前连接未与本次扫码绑定，请重新选择仪表后再投送"
@@ -1355,7 +1509,7 @@ class ProjectionService : Service() {
             mutableState.update { it.copy(output = message) }
             return
         }
-        if ((!testPattern && source == null) || output != null) return
+        if ((!testPattern && source == null) || output != null || finishingOutput != null) return
         keepRunning()
         lateinit var session: InstrumentOutput
         val settings = state.value
@@ -1367,6 +1521,12 @@ class ProjectionService : Service() {
         var failed: String? = null
         session = InstrumentOutput(
             this, target, profile, if (testPattern) null else preview,
+            directVideo = allowDirectVideo && model == InstrumentModel.DAYANG_VRX150,
+            onDirectSurface = { surface ->
+                if (surface != null) main.post {
+                    if (output === session) source?.let { current -> receiver.execute { current.requestFrame() } }
+                }
+            },
             onStatus = { status ->
                 main.post {
                     if (output === session) mutableState.update { it.copy(output = status) }
@@ -1377,17 +1537,28 @@ class ProjectionService : Service() {
                     if (output === session) {
                         if (message.contains("失败")) failed = message
                         record(message)
+                    } else if (finishingOutput === session) {
+                        record(message)
                     }
+                }
+            },
+            onPerformanceLog = { message ->
+                main.post {
+                    if (output === session) recordPerformance(message)
                 }
             },
             onFinished = {
                 main.post {
                     if (output === session) stopOutput(failed ?: "仪表投屏会话已结束")
+                    if (finishingOutput === session) finishOutputNow()
                 }
+            },
+            onDirectVideoFailed = { message ->
+                main.post { retryOutputWithBitmap(session, message) }
             },
         )
         output = session
-        if (!testPattern) source?.enableInstrument(true)
+        if (!testPattern) source?.enableInstrument(session)
         mutableState.update { it.copy(
             outputRunning = true,
             testPattern = testPattern,
@@ -1396,17 +1567,61 @@ class ProjectionService : Service() {
         sender.execute { session.run() }
     }
 
-    internal fun pauseOutput() {
-        autoOutput = false
-        stopOutput()
+    private fun retryOutputWithBitmap(session: InstrumentOutput, message: String) {
+        if (output !== session || !session.directVideo) return
+        record("$message，改用 Bitmap 转码")
+        stopOutput(message)
+        startOutput(false, allowDirectVideo = false)
     }
 
-    private fun stopOutput(message: String = "投屏已停止") {
-        val session = output ?: return
+    internal fun pauseOutput() {
+        autoOutput = false
+        val clock = instrumentClock
+        if (!stopOutput(
+                graceful = state.value.model == InstrumentModel.DAYANG_VRX150,
+                afterStop = { if (instrumentClock === clock) clock?.refreshInstrumentClock() },
+            )
+        ) clock?.refreshInstrumentClock()
+    }
+
+    private fun stopOutput(
+        message: String = "投屏已停止",
+        graceful: Boolean = false,
+        afterStop: (() -> Unit)? = null,
+    ): Boolean {
+        val session = output ?: return false
+        val finishing = graceful && session.requestGracefulStop()
+        if (finishing) expectInstrumentClockExit()
         output = null
-        session.stop()
-        source?.enableInstrument(false)
+        if (finishing) {
+            finishingOutput = session
+            finishingOutputEpoch = instrumentConnectionEpoch
+            finishOutputAction = afterStop
+            main.postDelayed({
+                if (finishingOutput === session) finishOutputNow()
+            }, 1500)
+        } else {
+            session.stop()
+        }
+        source?.enableInstrument(null)
         mutableState.update { it.copy(outputRunning = false, testPattern = false, output = message) }
+        releaseForegroundIfIdle()
+        return finishing
+    }
+
+    private fun finishOutputNow() {
+        val session = finishingOutput ?: return
+        val action = finishOutputAction
+        finishingOutput = null
+        finishingOutputEpoch = -1L
+        finishOutputAction = null
+        session.stop()
+        action?.invoke()
+        if (autoOutput && source != null && state.value.connected && !state.value.connecting &&
+            routeMatchesCurrentQr()
+        ) {
+            startOutput(false)
+        }
         releaseForegroundIfIdle()
     }
 
@@ -1435,7 +1650,14 @@ class ProjectionService : Service() {
     internal fun record(message: String) {
         if (message.isBlank()) return
         Log.i("CarWithin", message)
-        mutableState.update { it.copy(logs = (listOf(message) + it.logs).take(150)) }
+        val entry = "${LocalTime.now().format(diagnosticTimeFormat)} $message"
+        mutableState.update { it.copy(logs = (listOf(entry) + it.logs).take(150)) }
+    }
+
+    private fun recordPerformance(message: String) {
+        Log.i("CarWithin", message)
+        val entry = "${LocalTime.now().format(diagnosticTimeFormat)} $message"
+        mutableState.update { it.copy(performanceLogs = (listOf(entry) + it.performanceLogs).take(40)) }
     }
 
     private fun keepRunning() {
@@ -1456,7 +1678,9 @@ class ProjectionService : Service() {
     }
 
     private fun releaseForegroundIfIdle() {
-        if (source == null && output == null && carLifeRequest == null && foreground) {
+        if (source == null && output == null && finishingOutput == null && carLifeRequest == null &&
+            clockAfterExit == null && awaitingInstrumentClockExitEpoch == null && foreground
+        ) {
             foreground = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -1464,6 +1688,9 @@ class ProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        finishingOutput?.stop()
+        finishingOutput = null
+        finishOutputAction = null
         output?.stop()
         output = null
         val session = source
@@ -1486,6 +1713,8 @@ class ProjectionService : Service() {
         private val surfaceDecoder = SurfaceAvcDecoder(main)
         private val audioPlayer = CarLifeAudioPlayer(this@ProjectionService) { record(it) }
         private var instrumentDecoder: H264Decoder? = null
+        private var instrumentOutput: InstrumentOutput? = null
+        private var instrumentRetryPending = false
         private var instrumentWaitingForKey = false
         private var sps: ByteArray? = null
         private var pps: ByteArray? = null
@@ -1497,6 +1726,13 @@ class ProjectionService : Service() {
         private var height = reqH
         private var lastPts = 0L
         private var lastReport = 0L
+        private var lastInputStats = 0L
+        private var lastInputFrames = 0L
+        private var lastInputNs = 0L
+        private var longestInputGapNs = 0L
+        private var longestInputWorkNs = 0L
+        private var longestPreviewDecodeNs = 0L
+        private var longestInstrumentDecodeNs = 0L
         private var closed = false
         @Volatile var hasPicture = false
             private set
@@ -1531,8 +1767,11 @@ class ProjectionService : Service() {
         override fun onVideoFrame(data: ByteArray, timestampSec: Long) {
             if (closed) return
             try {
+                val inputNs = SystemClock.elapsedRealtimeNanos()
+                if (lastInputNs != 0L) longestInputGapNs = maxOf(longestInputGapNs, inputNs - lastInputNs)
+                lastInputNs = inputNs
                 val bytes = Avc.annexB(data)
-                lastPts = maxOf(lastPts + 1, SystemClock.elapsedRealtimeNanos() / 1000)
+                lastPts = maxOf(lastPts + 1, inputNs / 1000)
                 received++
                 val key = Avc.hasNal(bytes, 5)
                 sps = Avc.parameterSet(bytes, 7) ?: sps
@@ -1541,8 +1780,14 @@ class ProjectionService : Service() {
                     hasPicture = true
                     dispatch { record("CarLife 已接收首个完整关键帧") }
                 }
+                val previewStartedNs = SystemClock.elapsedRealtimeNanos()
                 surfaceDecoder.feed(bytes, key, sps, pps, lastPts, width, height)
+                val instrumentStartedNs = SystemClock.elapsedRealtimeNanos()
                 feedInstrument(bytes, key)
+                val finishedNs = SystemClock.elapsedRealtimeNanos()
+                longestPreviewDecodeNs = maxOf(longestPreviewDecodeNs, instrumentStartedNs - previewStartedNs)
+                longestInstrumentDecodeNs = maxOf(longestInstrumentDecodeNs, finishedNs - instrumentStartedNs)
+                longestInputWorkNs = maxOf(longestInputWorkNs, finishedNs - inputNs)
                 report()
             } catch (error: Exception) {
                 dispatch { finishSource(this, "CarLife 视频格式异常 · " + error.message) }
@@ -1588,8 +1833,11 @@ class ProjectionService : Service() {
         }
 
         @Synchronized
-        fun enableInstrument(enabled: Boolean) {
+        fun enableInstrument(output: InstrumentOutput?) {
             instrumentDecoder?.release()
+            instrumentOutput = output
+            instrumentRetryPending = false
+            val enabled = output != null
             instrumentDecoder = if (enabled) H264Decoder(this) else null
             instrumentWaitingForKey = enabled
             preview.clear()
@@ -1597,7 +1845,17 @@ class ProjectionService : Service() {
         }
 
         private fun feedInstrument(bytes: ByteArray, key: Boolean) {
+            val output = instrumentOutput ?: return
             val decoder = instrumentDecoder ?: return
+            if (instrumentRetryPending) return
+            try {
+                if (output.directVideo && preview.feedDirect(bytes, key, sps, pps, lastPts, width, height)) return
+            } catch (error: Exception) {
+                instrumentRetryPending = true
+                val message = "仪表 Surface 解码失败 · ${error.message ?: error.javaClass.simpleName}"
+                dispatch { retryOutputWithBitmap(output, message) }
+                return
+            }
             var frame = bytes
             if (instrumentWaitingForKey) {
                 if (!key) return
@@ -1611,6 +1869,32 @@ class ProjectionService : Service() {
 
         private fun report() {
             val now = SystemClock.elapsedRealtime()
+            if (lastInputStats == 0L) {
+                lastInputStats = now
+                lastInputFrames = received
+            }
+            val inputDuration = now - lastInputStats
+            if (inputDuration >= 5000) {
+                preview.directDecoderDrops()?.let { drops ->
+                    val inputSummary = String.format(
+                        Locale.ROOT,
+                        "CarLife → 仪表 · 接收 %.1f FPS · 接收最长间隔 %.1f ms · 单帧处理最长 %.1f ms · 预览解码最长 %.1f ms · 仪表解码最长 %.1f ms · 仪表解码缓冲不足 %d 次",
+                        (received - lastInputFrames) * 1000.0 / inputDuration,
+                        longestInputGapNs / 1e6,
+                        longestInputWorkNs / 1e6,
+                        longestPreviewDecodeNs / 1e6,
+                        longestInstrumentDecodeNs / 1e6,
+                        drops,
+                    )
+                    dispatch { recordPerformance(inputSummary) }
+                }
+                lastInputStats = now
+                lastInputFrames = received
+                longestInputGapNs = 0L
+                longestInputWorkNs = 0L
+                longestPreviewDecodeNs = 0L
+                longestInstrumentDecodeNs = 0L
+            }
             if (lastReport == 0L) {
                 lastReport = now
                 return
@@ -1632,7 +1916,8 @@ class ProjectionService : Service() {
             lastRendered = rendered
             Log.i("CarWithinPreview", description + " · 解码输入丢帧 " + surfaceDecoder.dropped)
             dispatch { mutableState.update { it.copy(source = description, width = actualWidth, height = actualHeight) } }
-            if (surfaceDecoder.needsKeyFrame && now - lastRequested >= 3000) {
+            if ((surfaceDecoder.needsKeyFrame || (instrumentDecoder != null && preview.needsDirectKeyFrame())) &&
+                now - lastRequested >= 3000) {
                 lastRequested = now
                 receiver.execute { requestFrame() }
             }

@@ -6,6 +6,7 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
 import android.util.Base64;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
 import java.net.*;
@@ -31,6 +32,12 @@ import javax.crypto.Cipher;
  */
 final class EasyConnPxcConnection implements AutoCloseable {
     record CaptureConfig(int width, int height, int fps, int encoder, byte extFlag) {}
+    record ExtendConfig(StreamProfile.Viewport displayRect, StreamProfile.Viewport safeRect,
+                        int supportFunction, boolean hasViewAreaConfig) {
+        StreamProfile.Viewport contentViewport() {
+            return safeRect != null ? safeRect : displayRect;
+        }
+    }
     private record NsdEndpoint(Inet4Address address, int port, String packageName) {}
     private record ProbeResult(boolean accepted, String detail, Inet4Address localAddress) {}
     interface ProbeCancellation {
@@ -42,6 +49,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
     private static final int PORT_MEDIA = 10921;
     private static final int PORT_CONTROL = 10922;
     private static final int PORT_PROBE_DEFAULT = 10930;
+    private static final String VRX150_CHANNEL = "21318";
 
     // Observed on QJMotor Sai600 (HYTY75-1025) mDNS and standard CFMOTO/EasyConn dashboards.
     private static final String PKG_EASYRIDE = "net.easyconn.carman.easyride";
@@ -60,6 +68,8 @@ final class EasyConnPxcConnection implements AutoCloseable {
     private final CountDownLatch configured = new CountDownLatch(1);
     private final CountDownLatch mediaStarted = new CountDownLatch(1);
     private final CountDownLatch videoArrived = new CountDownLatch(1);
+    private final CountDownLatch stopServiceReply = new CountDownLatch(1);
+    private final CountDownLatch stopServiceFinished = new CountDownLatch(1);
     private final Object frameLock = new Object();
 
     private KeyPair keys;
@@ -68,13 +78,21 @@ final class EasyConnPxcConnection implements AutoCloseable {
     private volatile Socket video;
     private volatile Socket reverseControl;
     private volatile boolean frameRequested;
+    private long lastVideoRequestNs;
+    private long maxVideoRequestGapNs;
+    private volatile boolean videoSendingStopped;
     private volatile boolean closed;
     private volatile IOException failure;
+    private volatile Socket stopServiceSocket;
+    private volatile boolean stopServiceAcknowledged;
 
     private volatile int negotiatedWidth = 800;
     private volatile int negotiatedHeight = 362;
     private volatile int negotiatedFps = 25;
+    private volatile StreamProfile.Viewport contentViewport;
     private volatile long framesSent;
+    private record ClockFormat(boolean includesDateTime, String channel) {}
+    private volatile ClockFormat clockFormat = new ClockFormat(false, "");
     private volatile int dashboardSupportFunction;
     private volatile int dashboardSupportFunctionEx = -1;
     private volatile boolean captureConfigured;
@@ -91,6 +109,13 @@ final class EasyConnPxcConnection implements AutoCloseable {
     int getNegotiatedWidth() { return negotiatedWidth; }
     int getNegotiatedHeight() { return negotiatedHeight; }
     int getNegotiatedFps() { return negotiatedFps; }
+    StreamProfile.Viewport getContentViewport(int width, int height) {
+        StreamProfile.Viewport viewport = contentViewport;
+        if (viewport == null) return StreamProfile.Viewport.full(width, height);
+        StreamProfile.Viewport clamped = StreamProfile.Viewport.clamped(
+                viewport.left(), viewport.top(), viewport.right(), viewport.bottom(), width, height);
+        return clamped != null ? clamped : StreamProfile.Viewport.full(width, height);
+    }
 
     /** Pure parser shared with unit tests; aligns dimensions to even numbers. */
     static CaptureConfig parseCaptureConfig(byte[] body) throws IOException {
@@ -120,6 +145,57 @@ final class EasyConnPxcConnection implements AutoCloseable {
                 .putShort((short) cfg.height());
         if (cfg.extFlag() != 0) buffer.put(cfg.extFlag());
         return buffer.array();
+    }
+
+    static ExtendConfig parseExtendConfig(byte[] body, int frameWidth, int frameHeight) {
+        if (body == null || body.length == 0 || frameWidth <= 0 || frameHeight <= 0) {
+            return new ExtendConfig(null, null, 0, false);
+        }
+        try {
+            JSONObject root = new JSONObject(new String(body, StandardCharsets.UTF_8));
+            int supportFunction = root.optInt("supportFunction", 0);
+            JSONObject viewAreaConfig = root.optJSONObject("viewAreaConfig");
+            if (viewAreaConfig == null) {
+                return new ExtendConfig(null, null, supportFunction, false);
+            }
+            JSONArray viewAreas = viewAreaConfig.optJSONArray("viewAreas");
+            JSONObject selected = viewAreas == null ? null : viewAreas.optJSONObject(0);
+            StreamProfile.Viewport displayRect = null;
+            StreamProfile.Viewport safeRect = null;
+            if (selected != null) {
+                int originX = selected.optInt("originX", 0);
+                int originY = selected.optInt("originY", 0);
+                int areaW = Math.min(selected.optInt("width", 0), frameWidth);
+                int areaH = Math.min(selected.optInt("height", 0), frameHeight);
+                if (areaW > 0 && areaH > 0) {
+                    displayRect = StreamProfile.Viewport.clamped(
+                            originX, originY, originX + areaW, originY + areaH, frameWidth, frameHeight);
+                }
+                JSONObject safe = selected.optJSONObject("safeArea");
+                if (displayRect != null && safe != null) {
+                    int safeW = safe.optInt("width", 0);
+                    int safeH = safe.optInt("height", 0);
+                    if (safeW > 0 && safeH > 0) {
+                        int safeLeft = displayRect.left() + safe.optInt("originX", 0);
+                        int safeTop = displayRect.top() + safe.optInt("originY", 0);
+                        safeRect = StreamProfile.Viewport.clampedIn(
+                                safeLeft, safeTop, safeLeft + safeW, safeTop + safeH, displayRect);
+                    }
+                }
+            }
+            return new ExtendConfig(displayRect, safeRect, supportFunction, true);
+        } catch (Exception ignored) {
+            return new ExtendConfig(null, null, 0, false);
+        }
+    }
+
+    static byte[] buildExtendReply(ExtendConfig cfg) throws org.json.JSONException {
+        JSONObject reply = new JSONObject();
+        if (cfg.hasViewAreaConfig()) {
+            reply.put("viewAreaConfig", new JSONObject().put("state", 0));
+        }
+        reply.put("supportFunction", cfg.supportFunction());
+        return reply.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     void start() throws Exception {
@@ -401,6 +477,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
                         dashboardSupportFunctionEx = info.has("supportFunctionEx")
                                 ? info.optInt("supportFunctionEx", 0) : -1;
                         String channel = info.optString("channel", "");
+                        clockFormat = new ClockFormat(info.optBoolean("supportSyncCorrectTime"), channel);
                         String carBrand = info.optString("carBrand", "");
                         String carModel = info.optString("carModel", "");
                         sendControl(s, cmd + 1, buildPhoneInfo(huid));
@@ -409,6 +486,11 @@ final class EasyConnPxcConnection implements AutoCloseable {
                                 " (HUID=" + huid.substring(0, Math.min(8, huid.length())) + "…" +
                                 "，channel=" + (channel.isEmpty() ? "-" : channel) +
                                 "，车型=" + joinVehicle(carBrand, carModel) + ")");
+                        if (VRX150_CHANNEL.equals(channel)) {
+                            listener.log("PXC 仪表校时能力 supportSyncCorrectTime="
+                                    + (info.has("supportSyncCorrectTime") ? clockFormat.includesDateTime() : "未提供")
+                                    + "，currentHUTime=" + info.optLong("currentHUTime", -1));
+                        }
                         break;
                     }
                     case 0x103e0: {
@@ -429,10 +511,20 @@ final class EasyConnPxcConnection implements AutoCloseable {
                         break;
                     }
                     case 0x10450: {
-                        sendControl(s, cmd + 1, timeReply());
-                        listener.log("已回复 PXC 仪表时间查询（0x10450 → 0x10451）");
+                        ClockFormat format = clockFormat;
+                        String reply = timeReply(format.includesDateTime(), format.channel(),
+                                System.currentTimeMillis(), TimeZone.getDefault());
+                        sendControl(s, cmd + 1, reply);
+                        listener.log("已回复 PXC 仪表时间查询（0x10450 → 0x10451，已发送 "
+                                + framesSent + " 帧，查询载荷 " + m.payload().length + " 字节）" + reply);
                         break;
                     }
+                    case 0x20151:
+                        if (s == stopServiceSocket) {
+                            stopServiceAcknowledged = true;
+                            stopServiceReply.countDown();
+                        }
+                        break;
                     case 0x0:
                     case 0x70000001:
                     case 0x20591:
@@ -449,7 +541,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
                 }
             }
         } catch (Exception e) {
-            fail(e);
+            if (!videoSendingStopped || s == reverseControl) fail(e);
         }
     }
 
@@ -467,11 +559,13 @@ final class EasyConnPxcConnection implements AutoCloseable {
                         negotiatedWidth = cfg.width();
                         negotiatedHeight = cfg.height();
                         negotiatedFps = Math.max(15, Math.min(30, cfg.fps()));
+                        contentViewport = null;
                         sendAuxiliary(s, out, 17, token, buildCaptureReply(cfg));
                         captureConfigured = true;
                         trySendSwitchFront(false);
                         configured.countDown();
-                        listener.log("仪表协商画布：" + cfg.width() + "×" + cfg.height() + "@" + negotiatedFps + "fps (enc=" + cfg.encoder() + ")");
+                        listener.log("仪表协商画布：" + cfg.width() + "×" + cfg.height() + "@" + negotiatedFps
+                                + "fps (enc=" + cfg.encoder() + ", ext=" + cfg.extFlag() + ")");
                         break;
                     }
                     case 48: {
@@ -483,8 +577,23 @@ final class EasyConnPxcConnection implements AutoCloseable {
                         sendAuxiliary(s, out, 65, token, null);
                         break;
                     case 96:
-                        sendAuxiliary(s, out, 97, token, "{\"state\":0}".getBytes(StandardCharsets.UTF_8));
+                    {
+                        byte[] body = req.payload();
+                        ExtendConfig ext = parseExtendConfig(body, negotiatedWidth, negotiatedHeight);
+                        contentViewport = ext.contentViewport();
+                        sendAuxiliary(s, out, 97, token, buildExtendReply(ext));
+                        String raw = body == null ? "" : new String(body, StandardCharsets.UTF_8).replaceAll("\\s+", " ");
+                        if (raw.length() > 240) raw = raw.substring(0, 240) + "…";
+                        listener.log("仪表扩展配置(0x60)："
+                                + (ext.contentViewport() != null
+                                        ? "有效区=" + formatViewport(ext.contentViewport())
+                                                + (ext.safeRect() != null && ext.displayRect() != null
+                                                        ? " (display=" + formatViewport(ext.displayRect()) + ")" : "")
+                                        : "无裁剪区")
+                                + "，supportFunction=" + ext.supportFunction()
+                                + (raw.isEmpty() ? "" : "，raw=" + raw));
                         break;
+                    }
                     case 112:
                         sendAuxiliary(s, out, 113, token, null);
                         mediaStarted.countDown();
@@ -498,7 +607,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
                 }
             }
         } catch (Exception e) {
-            fail(e);
+            if (!videoSendingStopped) fail(e);
         }
     }
 
@@ -516,13 +625,32 @@ final class EasyConnPxcConnection implements AutoCloseable {
                 TailingProtocol.Auxiliary req = TailingProtocol.readAuxiliary(in);
                 if (req.command() == 114) {
                     synchronized (frameLock) {
+                        long now = System.nanoTime();
+                        if (lastVideoRequestNs != 0) {
+                            maxVideoRequestGapNs = Math.max(maxVideoRequestGapNs, now - lastVideoRequestNs);
+                        }
+                        lastVideoRequestNs = now;
                         frameRequested = true;
                         frameLock.notifyAll();
                     }
                 }
             }
         } catch (Exception e) {
-            fail(e);
+            if (!videoSendingStopped) fail(e);
+        }
+    }
+
+    boolean hasVideoRequest() throws IOException {
+        check();
+        return frameRequested;
+    }
+
+    long takeMaxVideoRequestGapNs() {
+        synchronized (frameLock) {
+            long observedGap = lastVideoRequestNs == 0 ? 0 : System.nanoTime() - lastVideoRequestNs;
+            long maxGap = Math.max(observedGap, maxVideoRequestGapNs);
+            maxVideoRequestGapNs = 0;
+            return maxGap;
         }
     }
 
@@ -533,7 +661,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
         if (annexB == null || annexB.length <= 4) return;
         long deadline = System.currentTimeMillis() + 10_000L;
         synchronized (frameLock) {
-            while (!closed && failure == null && !frameRequested) {
+            while (!closed && failure == null && !videoSendingStopped && !frameRequested) {
                 long left = deadline - System.currentTimeMillis();
                 if (left <= 0) throw new SocketTimeoutException("等待仪表逐帧拉取超时（10s）");
                 try {
@@ -544,6 +672,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
                 }
             }
             check();
+            if (videoSendingStopped) throw new InterruptedIOException("已停止视频发送");
             frameRequested = false;
         }
         OutputStream out = s.getOutputStream();
@@ -558,8 +687,9 @@ final class EasyConnPxcConnection implements AutoCloseable {
             firstFrameSent = true;
             trySendSwitchFront(true);
         }
-        if (framesSent <= 3 || framesSent % 120 == 0) {
-            listener.log("亿连已推送第 " + framesSent + " 帧 (" + annexB.length + " B)");
+        if (framesSent <= 3) listener.log("亿连已推送第 " + framesSent + " 帧 (" + annexB.length + " B)");
+        else if (framesSent % 120 == 0) {
+            listener.logPerformance("亿连已推送第 " + framesSent + " 帧 (" + annexB.length + " B)");
         }
     }
 
@@ -610,21 +740,22 @@ final class EasyConnPxcConnection implements AutoCloseable {
         }
     }
 
-    private static String timeReply() {
-        long now = System.currentTimeMillis();
-        TimeZone zone = TimeZone.getDefault();
-        SimpleDateFormat formatter = new SimpleDateFormat("dd.MM.yyyy HH:mm:ss:SSS", Locale.US);
-        formatter.setTimeZone(zone);
-        try {
-            return new JSONObject()
-                    .put("time", now)
-                    .put("currentTime", now + zone.getOffset(now))
-                    .put("currentTimeZone", zone.getID())
-                    .put("dateTime", formatter.format(new Date(now)))
-                    .toString();
-        } catch (Exception e) {
-            return "{\"time\":" + now + ",\"currentTime\":" + (now + zone.getOffset(now)) + "}";
+    static String timeReply(boolean includesDateTime, String channel, long now, TimeZone zone) throws org.json.JSONException {
+        JSONObject reply = new JSONObject().put("time", now)
+                .put("currentTime", now + zone.getOffset(now))
+                .put("currentTimeZone", zone.getID());
+        if (includesDateTime) {
+            String pattern = "21312".equals(channel) || "21313".equals(channel)
+                    ? "dd:MM:yyyy HH:mm:ss:SSS" : "dd.MM.yyyy HH:mm:ss:SSS";
+            SimpleDateFormat formatter = new SimpleDateFormat(pattern, Locale.US);
+            formatter.setTimeZone(zone);
+            reply.put("dateTime", formatter.format(new Date(now)));
         }
+        return reply.toString();
+    }
+
+    private static String formatViewport(StreamProfile.Viewport v) {
+        return v.left() + "," + v.top() + "+" + v.width() + "×" + v.height();
     }
 
     private void sendControl(Socket s, int command, String json) throws IOException {
@@ -720,6 +851,51 @@ final class EasyConnPxcConnection implements AutoCloseable {
         }
     }
 
+    boolean requestServiceStop() {
+        Socket ctrl = reverseControl;
+        if (closed || failure != null || ctrl == null) return false;
+        synchronized (frameLock) {
+            if (videoSendingStopped) return true;
+            videoSendingStopped = true;
+            frameLock.notifyAll();
+        }
+        try {
+            threads.execute(() -> finishService(ctrl));
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
+    private void finishService(Socket ctrl) {
+        stopServiceSocket = ctrl;
+        try {
+            sendControl(ctrl, 0x20150, null);
+            stopServiceReply.await(600, TimeUnit.MILLISECONDS);
+            listener.log(stopServiceAcknowledged
+                    ? "仪表已确认退出投屏（0x20150 → 0x20151）"
+                    : "已发送仪表退出投屏（0x20150），未收到确认");
+        } catch (IOException error) {
+            listener.log("发送仪表退出投屏失败：" + error.getMessage());
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+        } finally {
+            Socket s = video;
+            if (s != null) {
+                try { s.close(); } catch (IOException ignored) {}
+            }
+            stopServiceFinished.countDown();
+        }
+    }
+
+    void awaitServiceStop() {
+        try {
+            stopServiceFinished.await(1, TimeUnit.SECONDS);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void check() throws IOException {
         if (failure != null) throw failure;
         if (closed) throw new IOException("亿连会话已停止");
@@ -736,6 +912,7 @@ final class EasyConnPxcConnection implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        stopServiceReply.countDown();
         synchronized (frameLock) { frameLock.notifyAll(); }
         for (Closeable c : resources) {
             try { c.close(); } catch (IOException ignored) {}

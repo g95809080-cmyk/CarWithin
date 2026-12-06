@@ -10,9 +10,18 @@ import java.util.*;
 import java.util.concurrent.locks.LockSupport;
 
 public final class MirrorSession {
-    public interface Listener {void log(String message);void stats(String message);void finished();}
+    public interface Listener {
+        void log(String message);
+        default void logPerformance(String message) { log(message); }
+        void stats(String message);
+        void finished();
+        default void directVideoFailed(String message) {}
+    }
     public interface FrameSource {
         boolean draw(Canvas canvas, Paint paint, int frame);
+        default boolean draw(Canvas canvas, Paint paint, int frame, StreamProfile.Viewport viewport) {
+            return draw(canvas, paint, frame);
+        }
         default long freshFrames() { return -1; }
         default long captureStartedNs() { return 0; }
         default long readyNs() { return 0; }
@@ -20,6 +29,10 @@ public final class MirrorSession {
         default boolean hasFreshFrame() { return true; }
         default void submitted() {}
         default long maxReadyGapNs() { return 0; }
+        default boolean supportsDirectVideo() { return false; }
+        default long directVideoSize() { return 0; }
+        default StreamProfile.Scale directScale() { return StreamProfile.Scale.FIT; }
+        default void setDecoderSurface(android.view.Surface surface) {}
         default void close() {}
     }
     private final android.content.Context context;
@@ -30,14 +43,29 @@ public final class MirrorSession {
     private final StreamProfile profile;
     private final FrameSource source;
     private volatile boolean stopped;
+    private volatile boolean gracefulStop;
     private volatile DatagramSocket video,control;
     private volatile TailingConnection tailing;
     private volatile EasyConnPxcConnection easyConn;
+    private static final long VIDEO_PULL_TIMEOUT_NS = 10_000_000_000L;
+    private static final long DIRECT_VIDEO_START_TIMEOUT_MS = 8_000L;
 
     public MirrorSession(android.content.Context context,P2pController.Route route,File capture,boolean repeatKey,StreamProfile profile,FrameSource source,Listener listener) {
         this.context=context.getApplicationContext();this.route=route;this.capture=capture;this.repeatKey=repeatKey;this.profile=profile;this.listener=listener;
-        this.source=source!=null?source:(canvas,paint,frame)->{
-            canvas.save();canvas.scale(canvas.getWidth()/848f,canvas.getHeight()/480f);TestPattern.draw(canvas,paint,frame,profile.fps());canvas.restore();return true;
+        this.source=source!=null?source:new FrameSource() {
+            @Override public boolean draw(Canvas canvas, Paint paint, int frame) {
+                return draw(canvas, paint, frame, StreamProfile.Viewport.full(canvas.getWidth(), canvas.getHeight()));
+            }
+            @Override public boolean draw(Canvas canvas, Paint paint, int frame, StreamProfile.Viewport viewport) {
+                canvas.drawColor(Color.BLACK);
+                canvas.save();
+                canvas.clipRect(viewport.left(), viewport.top(), viewport.right(), viewport.bottom());
+                canvas.translate(viewport.left(), viewport.top());
+                canvas.scale(viewport.width()/848f, viewport.height()/480f);
+                TestPattern.draw(canvas, paint, frame, profile.fps());
+                canvas.restore();
+                return true;
+            }
         };
     }
     public void stop() {
@@ -52,6 +80,13 @@ public final class MirrorSession {
             ec.cancelVideoRead();
             ec.close();
         }
+    }
+    boolean requestGracefulStop() {
+        EasyConnPxcConnection connection = easyConn;
+        if (connection == null) return false;
+        gracefulStop = true;
+        stopped = true;
+        return connection.requestServiceStop();
     }
     private DatagramSocket socket(int port) throws Exception {
         DatagramSocket s=new DatagramSocket(null);
@@ -106,8 +141,11 @@ public final class MirrorSession {
             try {
                 if(name==null)throw new IllegalStateException("没有Surface H.264编码器");
                 codec=MediaCodec.createByCodecName(name);codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
-                gpu=new GpuEncoderSurface(codec.createInputSurface(),width,height);codec.start();
-                listener.log("输入路径：OpenGL → 编码器Surface（省去CPU RGB→YUV，来源仍为Bitmap）");
+                gpu=new GpuEncoderSurface(codec.createInputSurface(),width,height,source.supportsDirectVideo());codec.start();
+                if (gpu.decoderSurface() != null) {
+                    source.setDecoderSurface(gpu.decoderSurface());
+                    listener.log("仪表输入：硬件解码 Surface → OpenGL → H.264 编码 Surface");
+                } else listener.log("输入路径：Bitmap → OpenGL → H.264 编码 Surface");
             } catch(Exception e) {
                 if(gpu!=null){gpu.close();gpu=null;}
                 if(codec!=null){codec.release();codec=null;}
@@ -118,9 +156,12 @@ public final class MirrorSession {
                 codec=MediaCodec.createByCodecName(name);codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);codec.start();
             }
             if(Build.VERSION.SDK_INT>=29)listener.log("编码器能力：硬件加速="+codec.getCodecInfo().isHardwareAccelerated()+"，纯软件="+codec.getCodecInfo().isSoftwareOnly());
-            listener.log("编码器 "+name+"，"+width+"×"+height+" Baseline / "+activeProfile.fps()+"fps / "+targetBitrate/1000+"kbps；约每0.5秒请求关键帧");
-            bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
-            Canvas canvas=new Canvas(bitmap);Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+            boolean vrx150 = ec != null && source.supportsDirectVideo();
+            listener.log("编码器 "+name+"，"+width+"×"+height+" Baseline / "+activeProfile.fps()+"fps / "+targetBitrate/1000+"kbps"
+                    +(vrx150?"；关键帧间隔设为 1 秒":"；约每0.5秒请求关键帧"));
+            boolean direct = gpu != null && gpu.decoderSurface() != null;
+            if (!direct) bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
+            Canvas canvas=direct?null:new Canvas(bitmap);Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
             int[] rgb=gpu==null?new int[width*height]:null;
             byte[] yRow=gpu==null?new byte[width]:null;
             NinebotProtocol protocol=new NinebotProtocol();MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
@@ -154,24 +195,56 @@ public final class MirrorSession {
             final Kcp kcpRef=kcp;
             byte[] csd=new byte[0];ByteArrayOutputStream partial=new ByteArrayOutputStream();
             long partialPts=-1;boolean partialKey=false;int submitted=0;
-            long began=SystemClock.elapsedRealtime(),nextFrame=began,nextBeat=began+1000,nextSync=began+500,nextStats=began+1000,firstPts=-1,lastSubmittedAt=-1;
+            long statsIntervalMs=vrx150?5000:1000;
+            long began=SystemClock.elapsedRealtime(),nextFrame=began,nextBeat=began+1000,nextSync=began+500,nextStats=began+statsIntervalMs,firstPts=-1,lastSubmittedAt=-1;
             Map<Integer,Long> probes=new LinkedHashMap<>();
-            long lastStatsAt=began,lastSourceFrames=0,lastEncodedFrames=0,sourceFrames=0;
+            long lastStatsAt=began,lastSourceFrames=0,lastSentFrames=0,sourceFrames=0,encodedFrames=0,lastEncodedFrames=0;
             record Pending(long captured,long ready,long drawStarted,long queued,boolean fresh) {}
+            record EncodedFrame(byte[] data, long timestamp, boolean key, Pending pending, long encodedAt) {}
             Map<Long,Pending> inFlight=new HashMap<>();
+            EncodedFrame awaitingPull = null;
             long conversionNs=0,conversionCount=0,codecNs=0,codecCount=0;
             long sourceNs=0,busNs=0,phoneNs=0,phoneMaxNs=0,freshCount=0,sendNs=0,sendMaxNs=0,sendCount=0;
+            long pullMaxNs=0;
+            long directInputStarted=-1;
             long inputMaxNs=0,lastOutputNs=0,outputGapMaxNs=0;int keyCount=0,maxFrameBytes=0;
             while(!stopped && (!self || SystemClock.elapsedRealtime()-began<3000)) {
                 long now=SystemClock.elapsedRealtime();
-                if((kcpRef==null || kcpRef.waitSnd()<256) && inFlight.size()<2 && FramePacing.shouldSubmit(now,nextFrame,lastSubmittedAt,source.hasFreshFrame(),activeProfile.fps())) {
-                    if(now>=nextSync) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);nextSync=now+500;}
+                if (direct) {
+                    try {
+                        gpu.latchVideo();
+                    } catch (RuntimeException error) {
+                        if (!stopped) listener.directVideoFailed("仪表 GPU 取帧失败 · "+error.getMessage());
+                        return;
+                    }
+                }
+                StreamProfile.Viewport viewport = ec != null
+                        ? ec.getContentViewport(width, height)
+                        : StreamProfile.Viewport.full(width, height);
+                StreamProfile.Scale directScale = direct ? source.directScale() : activeProfile.scale();
+                long directVideoSize = direct ? source.directVideoSize() : 0;
+                boolean freshVideo = direct
+                        ? (gpu.hasFreshVideo() || gpu.needsRedraw(directScale, viewport))
+                        : source.hasFreshFrame();
+                int framesInPipeline = inFlight.size() + (awaitingPull == null ? 0 : 1);
+                if((kcpRef==null || kcpRef.waitSnd()<256) && framesInPipeline<2 && FramePacing.shouldSubmit(now,nextFrame,lastSubmittedAt,freshVideo,activeProfile.fps())) {
+                    if(!vrx150 && now>=nextSync) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);nextSync=now+500;}
                     long drawStartedNs=SystemClock.elapsedRealtimeNanos();
-                    int input=source.draw(canvas,paint,submitted)?(gpu!=null?0:codec.dequeueInputBuffer(0)):-1;
+                    long pts=(now-began)*1000;
+                    int input;
+                    if (direct) {
+                        try {
+                            input=gpu.submitVideo(pts,directVideoSize,directScale,viewport)?0:-1;
+                        } catch (RuntimeException error) {
+                            if (!stopped) listener.directVideoFailed("仪表 GPU 合成失败 · "+error.getMessage());
+                            return;
+                        }
+                    } else {
+                        input=source.draw(canvas,paint,submitted,viewport)?(gpu!=null?0:codec.dequeueInputBuffer(0)):-1;
+                    }
                     if(input>=0) {
-                        long pts=(now-began)*1000;
-                        if(gpu!=null)gpu.submit(bitmap,pts,source.freshFrame());
-                        else {
+                        if(!direct && gpu!=null)gpu.submit(bitmap,pts,source.freshFrame());
+                        else if(!direct) {
                             bitmap.getPixels(rgb,0,width,0,0,width,height);
                             Image image=codec.getInputImage(input);
                             if(image==null)throw new IllegalStateException("编码器未提供 YUV 输入图像，需适配此手机输入格式");
@@ -182,37 +255,56 @@ public final class MirrorSession {
                         conversionNs+=queuedNs-drawStartedNs;conversionCount++;
                         inputMaxNs=Math.max(inputMaxNs,queuedNs-drawStartedNs);
                         long captured=source.captureStartedNs(),ready=source.readyNs();
-                        inFlight.put(pts,new Pending(captured>0?captured:drawStartedNs,ready>0?ready:drawStartedNs,drawStartedNs,queuedNs,source.freshFrame()));submitted++;
+                        inFlight.put(pts,new Pending(captured>0?captured:drawStartedNs,ready>0?ready:drawStartedNs,drawStartedNs,queuedNs,direct?freshVideo:source.freshFrame()));submitted++;
                         source.submitted();lastSubmittedAt=now;
                         nextFrame=FramePacing.nextDeadline(now,nextFrame,activeProfile.fps());
                     }
                 }
-                int output;
-                while((output=codec.dequeueOutputBuffer(info,0))!=MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if(output==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        MediaFormat actual=codec.getOutputFormat();csd=new byte[0];
-                        for(String k:new String[]{"csd-0","csd-1"})if(actual.containsKey(k))csd=Avc.join(csd,Avc.annexB(Avc.bytes(actual.getByteBuffer(k))));
-                        listener.log("实际输出 "+actual);continue;
+                while (!stopped) {
+                    if (awaitingPull == null) {
+                        int output=codec.dequeueOutputBuffer(info,0);
+                        if(output==MediaCodec.INFO_TRY_AGAIN_LATER)break;
+                        if(output==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            MediaFormat actual=codec.getOutputFormat();csd=new byte[0];
+                            for(String k:new String[]{"csd-0","csd-1"})if(actual.containsKey(k))csd=Avc.join(csd,Avc.annexB(Avc.bytes(actual.getByteBuffer(k))));
+                            listener.log("实际输出 "+actual);continue;
+                        }
+                        if(output<0)continue;
+                        byte[] data;
+                        try {
+                            ByteBuffer b=codec.getOutputBuffer(output);
+                            if(b==null||info.size==0)continue;
+                            b.position(info.offset);b.limit(info.offset+info.size);data=Avc.bytes(b);
+                        } finally {codec.releaseOutputBuffer(output,false);}
+                        if((info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)!=0){csd=Avc.annexB(data);continue;}
+                        boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
+                        if(partial.size()>0 && partialPts!=info.presentationTimeUs)throw new IllegalStateException("编码器分片 PTS 不一致");
+                        partialPts=info.presentationTimeUs;partialKey|=key;partial.write(data,0,data.length);
+                        if((info.flags&MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)!=0)continue;
+                        Pending pending=inFlight.remove(info.presentationTimeUs);
+                        long encodedAt=SystemClock.elapsedRealtimeNanos();
+                        if(pending!=null){codecNs+=encodedAt-pending.queued();codecCount++;}
+                        data=Avc.annexB(partial.toByteArray());partial.reset();key=partialKey||Avc.hasNal(data,5);partialKey=false;
+                        if(key && (!Avc.hasNal(data,7)||!Avc.hasNal(data,8)))data=Avc.join(csd,data);
+                        if(key && (!Avc.hasNal(data,7)||!Avc.hasNal(data,8)))throw new IllegalStateException("关键帧缺少 SPS/PPS");
+                        if(firstPts<0)firstPts=info.presentationTimeUs;
+                        long timestamp=Math.max(0,(info.presentationTimeUs-firstPts)/1000);
+                        awaitingPull=new EncodedFrame(data,timestamp,key,pending,encodedAt);
+                        encodedFrames++;
                     }
-                    if(output<0)continue;
-                    byte[] data;
-                    try {
-                        ByteBuffer b=codec.getOutputBuffer(output);
-                        if(b==null||info.size==0)continue;
-                        b.position(info.offset);b.limit(info.offset+info.size);data=Avc.bytes(b);
-                    } finally {codec.releaseOutputBuffer(output,false);}
-                    if((info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)!=0){csd=Avc.annexB(data);continue;}
-                    boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
-                    if(partial.size()>0 && partialPts!=info.presentationTimeUs)throw new IllegalStateException("编码器分片 PTS 不一致");
-                    partialPts=info.presentationTimeUs;partialKey|=key;partial.write(data,0,data.length);
-                    if((info.flags&MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)!=0)continue;
-                    Pending pending=inFlight.remove(info.presentationTimeUs);
-                    if(pending!=null){codecNs+=SystemClock.elapsedRealtimeNanos()-pending.queued();codecCount++;}
-                    data=Avc.annexB(partial.toByteArray());partial.reset();key=partialKey||Avc.hasNal(data,5);partialKey=false;
-                    if(key && (!Avc.hasNal(data,7)||!Avc.hasNal(data,8)))data=Avc.join(csd,data);
-                    if(key && (!Avc.hasNal(data,7)||!Avc.hasNal(data,8)))throw new IllegalStateException("关键帧缺少 SPS/PPS");
-                    if(firstPts<0)firstPts=info.presentationTimeUs;
-                    long timestamp=Math.max(0,(info.presentationTimeUs-firstPts)/1000);
+                    if (vrx150) {
+                        long pullWait=SystemClock.elapsedRealtimeNanos()-awaitingPull.encodedAt();
+                        pullMaxNs=Math.max(pullMaxNs,pullWait);
+                        if (!ec.hasVideoRequest()) {
+                            if (pullWait>=VIDEO_PULL_TIMEOUT_NS) throw new SocketTimeoutException("等待仪表逐帧拉取超时（10s）");
+                            break;
+                        }
+                    }
+                    byte[] data=awaitingPull.data();
+                    long timestamp=awaitingPull.timestamp();
+                    boolean key=awaitingPull.key();
+                    Pending pending=awaitingPull.pending();
+                    awaitingPull=null;
                     if(saved!=null)saved.write(data);
                     long sendStartedNs=SystemClock.elapsedRealtimeNanos();
                     if(ec!=null) {
@@ -239,7 +331,16 @@ public final class MirrorSession {
                     }
                 }
                 now=SystemClock.elapsedRealtime();
-                long fresh=source.freshFrames();sourceFrames=Math.max(sourceFrames,fresh<0?submitted:fresh);
+                if (direct && encodedFrames == 0 && directVideoSize != 0) {
+                    if (directInputStarted < 0) directInputStarted=now;
+                    if (now-directInputStarted>=DIRECT_VIDEO_START_TIMEOUT_MS) {
+                        listener.directVideoFailed("仪表 GPU 转码首帧超时");
+                        return;
+                    }
+                } else {
+                    directInputStarted=-1;
+                }
+                long fresh=direct?gpu.availableFrames():source.freshFrames();sourceFrames=Math.max(sourceFrames,fresh<0?submitted:fresh);
                 if(kcpRef!=null && video!=null) {
                     for(int n=0;n<16;n++) {
                         DatagramPacket ack=new DatagramPacket(new byte[2048],2048);
@@ -265,10 +366,16 @@ public final class MirrorSession {
                 }
                 if(now>=nextStats) {
                     long elapsed=Math.max(1,now-lastStatsAt);
-                    String rates=String.format(Locale.US,"来源 %.1f FPS · 编码 %.1f FPS",(sourceFrames-lastSourceFrames)*1000.0/elapsed,(frames-lastEncodedFrames)*1000.0/elapsed);
+                    String rates=String.format(Locale.US,"来源 %.1f FPS · 编码 %.1f FPS",(sourceFrames-lastSourceFrames)*1000.0/elapsed,(encodedFrames-lastEncodedFrames)*1000.0/elapsed);
                     listener.stats((self?"本机自检":"发送中")+" · "+rates+"\n累计编码 "+frames+" 帧 · "+(tcpPull?"TCP":"RTP")+" "+packets[0]+" 包 / "+bytes[0]/1024+" KiB\n"+
                         (self?"未发送网络数据":tcpPull?"仪表已请求 "+packets[0]+" 帧": "仪表 RTCP 回应 "+replies+" 次"+(lastReply==0?"；尚无回应":"；距上次 "+(now-lastReply)/1000+" 秒")));
                     listener.log("FPS："+rates+"，目标 "+activeProfile.fps()+" FPS");
+                    if (vrx150) {
+                        listener.logPerformance(String.format(Locale.US,"VRX150 · %s · 发送 %.1f FPS · 提交编码 %.1f ms（含按需取纹理）· 纹理取帧最长 %.1f ms · 编码 %.1f ms · 拉帧等待最长 %.1f ms · 拉帧到达最长间隔 %.1f ms · 发送 %.1f/%.1f ms（平均/最长）· 最长两帧间隔 %.1f ms",
+                                rates,(frames-lastSentFrames)*1000.0/elapsed,conversionNs/1e6/Math.max(1,conversionCount),
+                                (direct?gpu.takeMaxLatchNs():0)/1e6,codecNs/1e6/Math.max(1,codecCount),
+                                pullMaxNs/1e6,ec.takeMaxVideoRequestGapNs()/1e6,sendNs/1e6/Math.max(1,sendCount),sendMaxNs/1e6,outputGapMaxNs/1e6));
+                    }
                     if(kcpRef!=null)listener.log("KCP待确认/排队："+kcpRef.waitSnd()+"段");
                     listener.log(String.format(Locale.US,"手机耗时：画面合成+输入准备 %.1f ms/帧，编码提交至输出 %.1f ms/帧，待编码 %d 帧（非端到端延迟）",
                         conversionNs/1e6/Math.max(1,conversionCount),codecNs/1e6/Math.max(1,codecCount),inFlight.size()));
@@ -277,11 +384,11 @@ public final class MirrorSession {
                     listener.log(String.format(Locale.US,"封包/发送：平均 %.1f / 最大 %.1f ms/帧",sendNs/1e6/Math.max(1,sendCount),sendMaxNs/1e6));
                     listener.log(String.format(Locale.US,"节奏：来源最大间隔 %.1f ms，输出最大间隔 %.1f ms，输入最长 %.1f ms，最大压缩帧 %.1f KiB，关键帧 %d（静止补帧间隔会变长）",
                         source.maxReadyGapNs()/1e6,outputGapMaxNs/1e6,inputMaxNs/1e6,maxFrameBytes/1024.0,keyCount));
-                    inputMaxNs=0;outputGapMaxNs=0;keyCount=0;maxFrameBytes=0;
+                    inputMaxNs=0;outputGapMaxNs=0;pullMaxNs=0;keyCount=0;maxFrameBytes=0;
                     sourceNs=0;busNs=0;phoneNs=0;phoneMaxNs=0;freshCount=0;sendNs=0;sendMaxNs=0;sendCount=0;
                     conversionNs=0;conversionCount=0;codecNs=0;codecCount=0;
-                    lastStatsAt=now;lastSourceFrames=sourceFrames;lastEncodedFrames=frames;
-                    nextStats=now+1000;
+                    lastStatsAt=now;lastSourceFrames=sourceFrames;lastEncodedFrames=encodedFrames;lastSentFrames=frames;
+                    nextStats=now+statsIntervalMs;
                 }
                 LockSupport.parkNanos(1000000);
             }
@@ -289,10 +396,16 @@ public final class MirrorSession {
                 (capture==null?"":"，本机视频="+capture.getName()));
         } catch(Exception e) {if(!stopped)listener.log("会话失败："+e.getClass().getSimpleName()+" / "+e.getMessage());}
         finally {
-            if(ec!=null){ec.finishMedia();ec.close();easyConn=null;}
+            if(ec!=null){
+                if(gracefulStop)ec.awaitServiceStop();
+                else ec.finishMedia();
+                ec.close();
+                easyConn=null;
+            }
             if(pxc!=null){pxc.finishMedia();pxc.close();tailing=null;}
             if(control!=null) {try {byte[] b=NinebotProtocol.bye();control.send(new DatagramPacket(b,b.length));}catch(Exception ignored){} control.close();control=null;}
             if(video!=null){video.close();video=null;}
+            if (gpu != null && gpu.decoderSurface() != null) source.setDecoderSurface(null);
             if(codec!=null){try{codec.stop();}catch(Exception ignored){}codec.release();}
             if(gpu!=null)gpu.close();
             if(bitmap!=null)bitmap.recycle();if(saved!=null)try{saved.close();}catch(IOException ignored){}

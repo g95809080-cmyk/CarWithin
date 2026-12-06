@@ -11,6 +11,26 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
      *  EASYCONN_TCP uses generic EasyConn / PXC reverse TCP (10930 probe + 10922/10921/10920)
      *  with runtime resolution negotiation (e.g. QJMotor Sai600 HYTY75-1025 800x362). */
     public enum Transport { DIRECT, KCP, TAILING_TCP, ZEEHO_TCP, EASYCONN_TCP }
+    public record Viewport(int left, int top, int right, int bottom) {
+        public int width() { return right - left; }
+        public int height() { return bottom - top; }
+        public static Viewport full(int width, int height) { return new Viewport(0, 0, width, height); }
+        public static Viewport clamped(int left, int top, int right, int bottom, int maxWidth, int maxHeight) {
+            int l = Math.max(0, Math.min(left, maxWidth));
+            int t = Math.max(0, Math.min(top, maxHeight));
+            int r = Math.max(l, Math.min(right, maxWidth));
+            int b = Math.max(t, Math.min(bottom, maxHeight));
+            return r > l && b > t ? new Viewport(l, t, r, b) : null;
+        }
+        public static Viewport clampedIn(int left, int top, int right, int bottom, Viewport bounds) {
+            if (bounds == null) return null;
+            int l = Math.max(bounds.left, Math.min(left, bounds.right));
+            int t = Math.max(bounds.top, Math.min(top, bounds.bottom));
+            int r = Math.max(l, Math.min(right, bounds.right));
+            int b = Math.max(t, Math.min(bottom, bounds.bottom));
+            return r > l && b > t ? new Viewport(l, t, r, b) : null;
+        }
+    }
     public StreamProfile(int width,int height,int fps,int bitrate,int rotation,Scale scale) {
         this(width,height,fps,bitrate,rotation,scale,Codec.H264,80,Transport.DIRECT);
     }
@@ -68,8 +88,21 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
     public float[] rect(int sourceWidth,int sourceHeight) {
         if(sourceWidth<=0||sourceHeight<=0)throw new IllegalArgumentException("源尺寸无效");
         int w=rotation%180==0?sourceWidth:sourceHeight,h=rotation%180==0?sourceHeight:sourceWidth;
-        if(scale==Scale.STRETCH)return new float[]{0,0,width,height};
-        float ratio=scale==Scale.FIT?Math.min((float)width/w,(float)height/h):Math.max((float)width/w,(float)height/h);
-        float rw=w*ratio,rh=h*ratio;return new float[]{(width-rw)/2,(height-rh)/2,(width+rw)/2,(height+rh)/2};
+        return contentRect(w,h,Viewport.full(width,height),scale);
+    }
+
+    static float[] contentRect(int sourceWidth, int sourceHeight, Viewport viewport, Scale scale) {
+        if (scale == Scale.STRETCH) {
+            return new float[]{viewport.left(), viewport.top(), viewport.right(), viewport.bottom()};
+        }
+        float widthRatio = (float) viewport.width() / sourceWidth;
+        float heightRatio = (float) viewport.height() / sourceHeight;
+        float ratio = scale == Scale.FIT ? Math.min(widthRatio, heightRatio) : Math.max(widthRatio, heightRatio);
+        float halfWidth = sourceWidth * ratio / 2f;
+        float halfHeight = sourceHeight * ratio / 2f;
+        float centerX = (viewport.left() + viewport.right()) / 2f;
+        float centerY = (viewport.top() + viewport.bottom()) / 2f;
+        return new float[]{centerX - halfWidth, centerY - halfHeight,
+                centerX + halfWidth, centerY + halfHeight};
     }
 }

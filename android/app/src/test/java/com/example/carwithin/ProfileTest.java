@@ -48,6 +48,18 @@ public class ProfileTest {
         StreamProfile p=new StreamProfile(800,480,10,1000000,0,StreamProfile.Scale.STRETCH);
         assertArrayEquals(new float[]{0,0,800,480},p.rect(640,960),.01f);
     }
+    @Test public void contentRectFitsAndCropsInsideNegotiatedViewport() {
+        StreamProfile.Viewport full = StreamProfile.Viewport.full(800, 352);
+        assertArrayEquals(new float[]{87.1111f, 0, 712.8889f, 352},
+                StreamProfile.contentRect(1280, 720, full, StreamProfile.Scale.FIT), .01f);
+        StreamProfile.Viewport safe = StreamProfile.Viewport.clamped(20, 10, 780, 330, 800, 352);
+        assertNotNull(safe);
+        assertArrayEquals(new float[]{115.5556f, 10, 684.4444f, 330},
+                StreamProfile.contentRect(1280, 720, safe, StreamProfile.Scale.FIT), .01f);
+        assertArrayEquals(new float[]{20, 10, 780, 330},
+                StreamProfile.contentRect(1280, 720, safe, StreamProfile.Scale.STRETCH), .01f);
+        assertNull(StreamProfile.Viewport.clamped(900, 400, 950, 450, 800, 352));
+    }
     @Test(expected=IllegalArgumentException.class) public void oddSizeRejected(){new StreamProfile(849,480,20,1500000,0,StreamProfile.Scale.FIT);}
     @Test(expected=IllegalArgumentException.class) public void excessivePixelsRejected(){new StreamProfile(1920,1920,20,1500000,0,StreamProfile.Scale.FIT);}
     @Test public void candidateHintDoesNotImplyIdentityOrResolution() {

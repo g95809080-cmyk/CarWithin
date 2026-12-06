@@ -815,6 +815,7 @@ public final class PhoneHotspotController {
         private final String ssid;
         private final String password;
         private final Runnable onReleased;
+        private Runnable closeWaiter;
         private final Runnable poll = this::pollGroup;
         private final Runnable responseTimeout = this::reportFailure;
         private final Runnable cleanupTimeout = () -> finish(false);
@@ -941,6 +942,7 @@ public final class PhoneHotspotController {
             P2pGroupOwnership.releaseHotspot();
             if (!cleared) reportFailure();
             else if (onReleased != null && !reportedFailure && !closed) onReleased.run();
+            if (closeWaiter != null) closeWaiter.run();
         }
     }
 
@@ -995,6 +997,14 @@ public final class PhoneHotspotController {
             reservation = null;
         }
         ready = false;
+    }
+
+    void afterClose(Runnable action) {
+        if (p2pCleanup == null) {
+            action.run();
+        } else {
+            p2pCleanup.closeWaiter = action;
+        }
     }
 
     private static HotspotConfig readConfig(WifiManager.LocalOnlyHotspotReservation value) {

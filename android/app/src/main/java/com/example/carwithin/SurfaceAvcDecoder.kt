@@ -1,18 +1,24 @@
 package com.example.carwithin
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
 /** Used by one CarLife session. Call feed, attach and close under that session's lock. */
-internal class SurfaceAvcDecoder(private val callbackHandler: Handler) {
+internal class SurfaceAvcDecoder(
+    private val callbackHandler: Handler? = null,
+    private val preferLowLatency: Boolean = false,
+) {
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
     @Volatile private var activeDecoder: MediaCodec? = null
     private val rendered = AtomicLong()
+    private val outputInfo = MediaCodec.BufferInfo()
     val framesRendered: Long get() = rendered.get()
     val needsKeyFrame: Boolean get() = surface?.isValid == true && codec == null
     var dropped = 0L
@@ -38,10 +44,18 @@ internal class SurfaceAvcDecoder(private val callbackHandler: Handler) {
                 format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
                 format.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+                if (preferLowLatency && Build.VERSION.SDK_INT >= 30 &&
+                    decoder.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                ) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
                 decoder.configure(format, output, null, 0)
-                decoder.setOnFrameRenderedListener({ instance, _, _ ->
-                    if (activeDecoder === instance) rendered.incrementAndGet()
-                }, callbackHandler)
+                callbackHandler?.let {
+                    decoder.setOnFrameRenderedListener({ instance, _, _ ->
+                        if (activeDecoder === instance) rendered.incrementAndGet()
+                    }, it)
+                }
                 decoder.start()
                 codec = decoder
                 activeDecoder = decoder
@@ -69,9 +83,8 @@ internal class SurfaceAvcDecoder(private val callbackHandler: Handler) {
     }
 
     private fun drain(decoder: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
         while (true) {
-            val index = decoder.dequeueOutputBuffer(info, 0)
+            val index = decoder.dequeueOutputBuffer(outputInfo, 0)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val format = decoder.outputFormat
                 width = size(format, MediaFormat.KEY_WIDTH, "crop-left", "crop-right")
@@ -79,7 +92,7 @@ internal class SurfaceAvcDecoder(private val callbackHandler: Handler) {
                 continue
             }
             if (index < 0) return
-            decoder.releaseOutputBuffer(index, info.size > 0)
+            decoder.releaseOutputBuffer(index, outputInfo.size > 0)
         }
     }
 

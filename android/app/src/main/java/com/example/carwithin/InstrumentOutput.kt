@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.view.Surface
 import androidx.core.graphics.createBitmap
 
 internal enum class CarLifeCanvasPreset(val title: String, val width: Int, val height: Int) {
@@ -48,6 +49,9 @@ internal class VideoPreview {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var bitmap: Bitmap? = null
     private var serial = 0L
+    private val directDecoder = SurfaceAvcDecoder(preferLowLatency = true)
+    private var directSurface: Surface? = null
+    @Volatile private var directSize = 0L
     @Volatile var scaleMode: StreamProfile.Scale = StreamProfile.Scale.FIT
         set(value) {
             if (field != value) {
@@ -71,39 +75,71 @@ internal class VideoPreview {
 
     @Synchronized
     fun clear() {
+        directDecoder.closeCodec()
+        directSize = 0L
         bitmap?.recycle()
         bitmap = null
         serial++
     }
 
-    fun source(): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
+    @Synchronized
+    fun feedDirect(data: ByteArray, key: Boolean, sps: ByteArray?, pps: ByteArray?, pts: Long, width: Int, height: Int): Boolean {
+        if (directSurface == null) return false
+        directDecoder.feed(data, key, sps, pps, pts, width, height)
+        if (directDecoder.width > 0 && directDecoder.height > 0) {
+            directSize = (directDecoder.width.toLong() shl 32) or directDecoder.height.toLong()
+        }
+        return true
+    }
+
+    @Synchronized
+    fun needsDirectKeyFrame() = directDecoder.needsKeyFrame
+
+    @Synchronized
+    fun directDecoderDrops(): Long? = if (directSurface != null) directDecoder.dropped else null
+
+    fun source(
+        directVideo: Boolean,
+        onDirectSurface: (Surface?) -> Unit,
+    ): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
         private var drawn = -1L
         private var fresh = false
         private var updates = 0L
         private val area = RectF()
+        private var lastViewport: StreamProfile.Viewport? = null
 
-        override fun draw(canvas: Canvas, paint: Paint, frame: Int): Boolean = synchronized(this@VideoPreview) {
+        override fun supportsDirectVideo() = directVideo
+        override fun directScale(): StreamProfile.Scale = scaleMode
+        override fun directVideoSize(): Long = directSize
+        override fun setDecoderSurface(surface: Surface?) {
+            synchronized(this@VideoPreview) {
+                directDecoder.attach(surface)
+                directSurface = surface
+                directSize = 0L
+            }
+            onDirectSurface(surface)
+        }
+
+        override fun draw(canvas: Canvas, paint: Paint, frame: Int): Boolean =
+            draw(canvas, paint, frame, StreamProfile.Viewport.full(canvas.width, canvas.height))
+
+        override fun draw(
+            canvas: Canvas,
+            paint: Paint,
+            frame: Int,
+            viewport: StreamProfile.Viewport,
+        ): Boolean = synchronized(this@VideoPreview) {
             val picture = bitmap ?: return@synchronized false
-            if (drawn != serial) {
-                val cw = canvas.width.toFloat()
-                val ch = canvas.height.toFloat()
-                val mode = scaleMode
-                when (mode) {
-                    StreamProfile.Scale.STRETCH -> area.set(0f, 0f, cw, ch)
-                    StreamProfile.Scale.CROP, StreamProfile.Scale.FIT -> {
-                        val ratio = if (mode == StreamProfile.Scale.CROP) {
-                            maxOf(cw / picture.width, ch / picture.height)
-                        } else {
-                            minOf(cw / picture.width, ch / picture.height)
-                        }
-                        val rw = picture.width * ratio
-                        val rh = picture.height * ratio
-                        area.set((cw - rw) / 2f, (ch - rh) / 2f, (cw + rw) / 2f, (ch + rh) / 2f)
-                    }
-                }
+            if (drawn != serial || viewport != lastViewport) {
+                val rect = StreamProfile.contentRect(picture.width, picture.height, viewport, scaleMode)
+                area.set(rect[0], rect[1], rect[2], rect[3])
                 canvas.drawColor(Color.BLACK)
+                canvas.save()
+                canvas.clipRect(viewport.left(), viewport.top(), viewport.right(), viewport.bottom())
                 canvas.drawBitmap(picture, null, area, this@VideoPreview.paint)
+                canvas.restore()
                 drawn = serial
+                lastViewport = viewport
                 fresh = true
                 updates++
             }
@@ -124,20 +160,27 @@ internal class InstrumentOutput(
     route: P2pController.Route,
     profile: StreamProfile,
     preview: VideoPreview?,
+    val directVideo: Boolean,
+    onDirectSurface: (Surface?) -> Unit,
     onStatus: (String) -> Unit,
     onLog: (String) -> Unit,
+    onPerformanceLog: (String) -> Unit,
     onFinished: () -> Unit,
+    onDirectVideoFailed: (String) -> Unit,
 ) {
-    private val session = MirrorSession(context, route, null, false, profile, preview?.source(), object : MirrorSession.Listener {
+    private val session = MirrorSession(context, route, null, false, profile, preview?.source(directVideo, onDirectSurface), object : MirrorSession.Listener {
         override fun log(message: String) {
             if (VERBOSE_LOG_PREFIXES.none(message::startsWith)) onLog(message)
         }
+        override fun logPerformance(message: String) = onPerformanceLog(message)
         override fun stats(message: String) = onStatus(message)
         override fun finished() = onFinished()
+        override fun directVideoFailed(message: String) = onDirectVideoFailed(message)
     })
 
     fun run() = session.run()
     fun stop() = session.stop()
+    fun requestGracefulStop() = session.requestGracefulStop()
 
     companion object {
         const val WIDTH = 848
